@@ -1,7 +1,7 @@
 asgiref==3.8.1
 boto3==1.43.41
 django-storages[s3]==1.14.6
-gunicorn==26.0.0
+gunicorn==27.0.1
 whitenoise[brotli]==6.12.0
 attrs==24.2.0
 bleach==6.4.0
