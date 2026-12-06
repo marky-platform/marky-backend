@@ -45,9 +45,9 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/marky
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11" # Dockerfile uses python:3.11.18
           cache: pip
