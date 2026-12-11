@@ -4,7 +4,7 @@ from django.db import IntegrityError, transaction
 from django.test import TestCase
 from utils.tests_base import MarkyAPITestCase
 from business.management.commands.seed import Command
-from business.models import Currency, BusinessProfile, SocialMediaLink
+from business.models import Currency, BusinessProfile, SocialMediaLink, Branch, BranchAttribute
 
 
 class TestBusinessProfileTenancy(MarkyAPITestCase):
@@ -329,6 +329,155 @@ class PublicBusinessProfileAPITests(MarkyAPITestCase):
     def test_slug_lookup_is_case_insensitive(self):
         response = self.client.get(f'/api/v1/public/business/{self.profile.business_id.upper()}/')
         self.assertEqual(response.status_code, 200)
+
+    def test_exposes_business_type_for_the_profile_label(self):
+        self.profile.business_type = 'entrepreneur'
+        self.profile.save(update_fields=['business_type'])
+
+        response = self.client.get(f'/api/v1/public/business/{self.profile.business_id}/')
+
+        self.assertEqual(response.data['business_type'], 'entrepreneur')
+
+
+class BusinessLocationUrlTests(MarkyAPITestCase):
+    URL = '/api/v1/business/locations/bulk-update/'
+    UPDATE_URL = '/api/v1/business/update/'
+    HOME_URL = '/api/v1/business/home-page/'
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.user, cls.profile = cls.make_user(
+            'biz_locations', 'biz_locations@test.com'
+        )
+        cls.attribute = BranchAttribute.objects.create(name='Wifi test')
+
+    def setUp(self):
+        self.client_ = self.auth_client(self.user)
+
+    def _save_locations(self, *entries):
+        return self.client_.post(
+            self.URL, {'locations': list(entries)}, format='json'
+        )
+
+    def _save_attributes(self):
+        return self.client_.patch(
+            self.UPDATE_URL,
+            {'headquarter_attributes': [self.attribute.id]},
+            format='json',
+        )
+
+    def test_rejects_a_free_text_address(self):
+        response = self._save_locations(
+            {'name': 'Casa Matriz', 'address': 'Av. Siempre Viva 123'}
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('https://', str(response.data))
+
+    def test_rejects_non_https_urls(self):
+        for address in ('http://maps.google.com/maps', 'javascript:alert(1)'):
+            response = self._save_locations({'name': 'Local', 'address': address})
+            self.assertEqual(response.status_code, 400, address)
+
+    def test_accepts_any_https_map_url_including_country_domains(self):
+        urls = [
+            'https://maps.app.goo.gl/abc123',
+            'https://www.google.com.py/maps/place/Asunci%C3%B3n',
+            'https://waze.com/ul/h6ez5n',
+        ]
+        response = self._save_locations(
+            *[{'name': f'Local {i}', 'address': url} for i, url in enumerate(urls)]
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertCountEqual(
+            [location['address'] for location in response.data['locations']], urls
+        )
+
+    def test_accepts_a_long_full_google_maps_url(self):
+        url = 'https://www.google.com/maps/place/Local/@-25.28,-57.63,17z/data=' + '!4m6' * 150
+        self.assertGreater(len(url), 255)
+
+        response = self._save_locations({'name': 'Local', 'address': url})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['locations'][0]['address'], url)
+
+    def test_locations_are_never_marked_as_headquarter(self):
+        self._save_locations(
+            {'name': 'Local Centro', 'address': 'https://maps.app.goo.gl/centro'},
+            {'name': 'Local Norte', 'address': 'https://maps.app.goo.gl/norte'},
+        )
+
+        self.assertFalse(
+            self.profile.branches.filter(is_headquarter=True).exists()
+        )
+
+    def test_home_hides_the_technical_headquarter(self):
+        self._save_attributes()
+        self._save_locations(
+            {'name': 'Local Centro', 'address': 'https://maps.app.goo.gl/centro'}
+        )
+
+        response = self.client_.get(self.HOME_URL)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [location['name'] for location in response.data['locations']],
+            ['Local Centro'],
+        )
+
+    def test_attributes_survive_and_stay_editable_after_saving_locations(self):
+        """Regresión: guardar ubicaciones creaba una segunda Casa Matriz y el
+        siguiente guardado de atributos fallaba con MultipleObjectsReturned."""
+        self.assertEqual(self._save_attributes().status_code, 200)
+        self.assertEqual(
+            self._save_locations(
+                {'name': 'Almacén', 'address': 'https://maps.app.goo.gl/a'}
+            ).status_code,
+            200,
+        )
+
+        response = self._save_attributes()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            self.profile.branches.filter(is_headquarter=True).count(), 1
+        )
+        home = self.client_.get(self.HOME_URL)
+        self.assertEqual(
+            [a['name'] for a in home.data['headquarter_attributes']],
+            ['Wifi test'],
+        )
+
+    def test_cannot_overwrite_the_technical_headquarter_by_id(self):
+        self._save_attributes()
+        technical = self.profile.branches.get(is_headquarter=True)
+
+        response = self._save_locations({
+            'id': technical.id,
+            'name': 'Hack',
+            'address': 'https://maps.app.goo.gl/x',
+        })
+
+        self.assertEqual(response.status_code, 400)
+        technical.refresh_from_db()
+        self.assertEqual(technical.address, 'Dirección principal')
+
+    def test_only_one_headquarter_per_business_in_db(self):
+        Branch.objects.create(
+            business=self.profile, name='A', address='x', is_headquarter=True
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Branch.objects.create(
+                business=self.profile, name='B', address='y', is_headquarter=True
+            )
+
+    def test_home_exposes_business_type(self):
+        response = self.client_.get(self.HOME_URL)
+
+        self.assertEqual(response.data['business_type'], self.profile.business_type)
 
 
 class TestSeedCurrencyNames(TestCase):

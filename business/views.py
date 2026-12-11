@@ -242,8 +242,9 @@ class SocialMediaLinkBulkUpdateView(APIView):
     Entries with an `id` update that existing location in place (preserving
     any attributes already attached to it); entries without an `id` are
     created; existing locations whose `id` is omitted from the payload are
-    deleted. The first location in the submitted list is marked as the
-    business's headquarter branch (used elsewhere for the "Atributos" row).
+    deleted. Addresses must be valid https:// URLs. Locations are never the
+    headquarter: the hidden "Casa Matriz" branch that stores the profile
+    attributes is untouched by this endpoint.
     """,
     request=BranchLocationsReplaceSerializer,
     responses={200: BranchLocationsReplaceResponseSerializer},
@@ -272,23 +273,23 @@ class BranchLocationsBulkUpdateView(APIView):
         try:
             with transaction.atomic():
                 submitted_ids = {entry['id'] for entry in locations if entry.get('id')}
-                business_profile.branches.exclude(id__in=submitted_ids).delete()
+                # Las ubicaciones nunca son Casa Matriz: esa fila técnica guarda
+                # los atributos del perfil y no se toca desde este endpoint.
+                locations_qs = business_profile.branches.filter(is_headquarter=False)
+                locations_qs.exclude(id__in=submitted_ids).delete()
 
                 result_branches = []
-                for index, entry in enumerate(locations):
-                    is_headquarter = index == 0
+                for entry in locations:
                     if entry.get('id'):
-                        branch = business_profile.branches.get(id=entry['id'])
+                        branch = locations_qs.get(id=entry['id'])
                         branch.name = entry['name']
                         branch.address = entry['address']
-                        branch.is_headquarter = is_headquarter
-                        branch.save()
+                        branch.save(update_fields=['name', 'address'])
                     else:
                         branch = Branch.objects.create(
                             business=business_profile,
                             name=entry['name'],
                             address=entry['address'],
-                            is_headquarter=is_headquarter,
                         )
                     result_branches.append(branch)
         except IntegrityError:
