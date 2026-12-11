@@ -11,6 +11,23 @@ from django.core.validators import URLValidator
 
 User = get_user_model()
 
+
+LOCATION_URL_MAX_LENGTH = 2048
+_location_url_validator = URLValidator(schemes=['https'])
+
+
+def is_valid_location_url(value):
+    """Una ubicación es cualquier enlace HTTPS válido (Google Maps de cualquier
+    país, Apple Maps, Waze…). Solo HTTPS: descarta `javascript:` y `http:`."""
+    if not isinstance(value, str) or len(value) > LOCATION_URL_MAX_LENGTH:
+        return False
+    try:
+        _location_url_validator(value)
+    except DjangoValidationError:
+        return False
+    return True
+
+
 # business_id doubles as the public profile slug (marky.one/<business_id>),
 # so it must never collide with a static top-level frontend route
 # (marky-admin's src/routes/paths.ts) — those routes always win over the
@@ -265,7 +282,7 @@ class BranchLocationEntrySerializer(serializers.Serializer):
     """
     id = serializers.IntegerField(required=False, allow_null=True)
     name = serializers.CharField(max_length=100)
-    address = serializers.CharField(max_length=255)
+    address = serializers.CharField(max_length=LOCATION_URL_MAX_LENGTH)
 
     def validate_name(self, value):
         value = value.strip()
@@ -277,6 +294,10 @@ class BranchLocationEntrySerializer(serializers.Serializer):
         value = value.strip()
         if not value:
             raise serializers.ValidationError('La dirección no puede estar vacía.')
+        if not is_valid_location_url(value):
+            raise serializers.ValidationError(
+                'Ingresa un enlace válido que empiece con https://.'
+            )
         return value
 
 
@@ -305,8 +326,12 @@ class BranchLocationsReplaceSerializer(serializers.Serializer):
         business = self.context['business']
         submitted_ids = {entry['id'] for entry in value if entry.get('id')}
         if submitted_ids:
+            # La Casa Matriz técnica (is_headquarter) guarda los atributos y
+            # no es una ubicación editable: su id no se acepta aquí.
             existing_ids = set(
-                business.branches.filter(id__in=submitted_ids).values_list('id', flat=True)
+                business.branches.filter(
+                    id__in=submitted_ids, is_headquarter=False
+                ).values_list('id', flat=True)
             )
             invalid_ids = submitted_ids - existing_ids
             if invalid_ids:
@@ -326,7 +351,7 @@ class BusinessProfileHomePageSerializer(serializers.ModelSerializer):
     categories = BusinessCategorySerializer(many=True, read_only=True)
     headquarter_attributes = serializers.SerializerMethodField()
     profile_image = serializers.SerializerMethodField()
-    locations = BranchLocationSerializer(source='branches', many=True, read_only=True)
+    locations = serializers.SerializerMethodField()
 
     class Meta:
         model = BusinessProfile
@@ -338,6 +363,7 @@ class BusinessProfileHomePageSerializer(serializers.ModelSerializer):
             'profile_image',
             'headquarter_attributes',
             'locations',
+            'business_type',
         ]
 
     def get_headquarter_attributes(self, obj):
@@ -351,6 +377,15 @@ class BusinessProfileHomePageSerializer(serializers.ModelSerializer):
             return []
         except Exception:
             return []
+
+    def get_locations(self, obj):
+        # La Casa Matriz técnica (is_headquarter=True, dirección "Dirección
+        # principal") solo guarda atributos: nunca se publica como ubicación.
+        locations = [
+            branch for branch in obj.branches.all()
+            if not branch.is_headquarter
+        ]
+        return BranchLocationSerializer(locations, many=True).data
 
     def get_profile_image(self, obj):
         request = self.context.get('request')

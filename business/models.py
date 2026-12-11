@@ -184,7 +184,9 @@ class Branch(models.Model):
 
     business = models.ForeignKey(BusinessProfile, related_name='branches', on_delete=models.CASCADE)
     name = models.CharField(max_length=100)
-    address = models.CharField(max_length=255)
+    # Las ubicaciones guardan un enlace (p. ej. Google Maps), que puede ser
+    # largo; la Casa Matriz técnica guarda el texto "Dirección principal".
+    address = models.CharField(max_length=2048)
 
     # en lugar de latitude + longitude:
     location = gis_models.PointField(
@@ -206,6 +208,15 @@ class Branch(models.Model):
 
     class Meta:
         ordering = ['business', 'name']
+        constraints = [
+            # Una sola Casa Matriz técnica por negocio: guarda los atributos
+            # del perfil y no es una ubicación publicable.
+            models.UniqueConstraint(
+                fields=['business'],
+                condition=models.Q(is_headquarter=True),
+                name='unique_headquarter_per_business',
+            ),
+        ]
 
     def __str__(self):
         return f"{self.business.business_id} – {self.name}"
