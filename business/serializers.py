@@ -260,7 +260,7 @@ class SocialMediaLinksReplaceSerializer(serializers.Serializer):
 class BranchAttributeSerializer(serializers.ModelSerializer):
     class Meta:
         model = BranchAttribute
-        fields = ['id', 'name']
+        fields = ['id', 'code', 'name', 'icon_key']
 
 
 class BranchLocationSerializer(serializers.ModelSerializer):
@@ -369,14 +369,17 @@ class BusinessProfileHomePageSerializer(serializers.ModelSerializer):
     def get_headquarter_attributes(self, obj):
         """
         Get attributes from the headquarter branch (is_headquarter=True).
+
+        Only active attributes of the business's own catalog are exposed, so
+        a deactivated one never shows up as a hidden selection.
         """
-        try:
-            headquarter_branch = obj.branches.filter(is_headquarter=True).first()
-            if headquarter_branch:
-                return BranchAttributeSerializer(headquarter_branch.attributes.all(), many=True).data
+        headquarter_branch = obj.branches.filter(is_headquarter=True).first()
+        if not headquarter_branch:
             return []
-        except Exception:
-            return []
+        attributes = BranchAttribute.objects.filter(
+            branches=headquarter_branch
+        ).for_business_type(obj.business_type)
+        return BranchAttributeSerializer(attributes, many=True).data
 
     def get_locations(self, obj):
         # La Casa Matriz técnica (is_headquarter=True, dirección "Dirección
@@ -424,20 +427,40 @@ class BusinessProfileUpdateSerializer(serializers.Serializer):
                 "At least one field must be provided: 'description' or 'headquarter_attributes'"
             )
         
-        # Validate that all attribute IDs exist
-        if 'headquarter_attributes' in data:
-            attribute_ids = data['headquarter_attributes']
-            if attribute_ids:  # Only validate if not empty
-                existing_ids = set(BranchAttribute.objects.filter(
-                    id__in=attribute_ids
-                ).values_list('id', flat=True))
-                invalid_ids = set(attribute_ids) - existing_ids
-                if invalid_ids:
-                    raise serializers.ValidationError({
-                        'headquarter_attributes': f'Invalid attribute IDs: {list(invalid_ids)}'
-                    })
-        
         return data
+
+    def validate_headquarter_attributes(self, attribute_ids):
+        """Requires `business` (the BusinessProfile) in the serializer context."""
+        if len(attribute_ids) > BranchAttribute.MAX_SELECTED:
+            raise serializers.ValidationError(
+                f'Puedes elegir como máximo {BranchAttribute.MAX_SELECTED} atributos.'
+            )
+        if len(set(attribute_ids)) != len(attribute_ids):
+            raise serializers.ValidationError('No puedes repetir atributos.')
+
+        requested = set(attribute_ids)
+        attributes = BranchAttribute.objects.filter(id__in=requested)
+        active_by_id = dict(attributes.values_list('id', 'is_active'))
+
+        missing = requested - active_by_id.keys()
+        if missing:
+            raise serializers.ValidationError(
+                f'No existen los atributos: {sorted(missing)}'
+            )
+        inactive = [pk for pk, is_active in active_by_id.items() if not is_active]
+        if inactive:
+            raise serializers.ValidationError(
+                f'Atributos no disponibles actualmente: {sorted(inactive)}'
+            )
+        available = set(attributes.for_business_type(
+            self.context['business'].business_type
+        ).values_list('id', flat=True))
+        if requested - available:
+            raise serializers.ValidationError(
+                'Atributos no disponibles para tu tipo de negocio: '
+                f'{sorted(requested - available)}'
+            )
+        return attribute_ids
 
 
 class BusinessProfileUpdateResponseSerializer(serializers.Serializer):
