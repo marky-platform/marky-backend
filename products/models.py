@@ -19,6 +19,18 @@ class MultiBuyType(models.TextChoices):
     THREE_FOR_TWO = "3x2", "3x2"
 
 
+class ProductCtaType(models.TextChoices):
+    WHATSAPP = "whatsapp", "WhatsApp"
+    EXTERNAL_LINK = "external_link", "Enlace externo"
+
+
+class ProductCtaLabel(models.TextChoices):
+    ORDER_WHATSAPP = "order_whatsapp", "Pedir en WhatsApp"
+    INTERESTED = "interested", "Me interesa"
+    MORE_INFO = "more_info", "Más información"
+    BUY_NOW = "buy_now", "Comprar ahora"
+
+
 class ProductCategory(SlugAllocationMixin, models.Model):
     SLUG_SCOPE_FIELDS = ('business_id',)
     SLUG_FALLBACK_PREFIX = CATEGORY_FALLBACK_PREFIX
@@ -126,6 +138,14 @@ class Product(SlugAllocationMixin, models.Model):
     celiac_info = models.JSONField(
         null=True, blank=True, help_text="Declaraciones SIN TACC; null = desactivado"
     )
+    cta_enabled = models.BooleanField(default=False)
+    cta_type = models.CharField(
+        max_length=20, choices=ProductCtaType.choices, null=True, blank=True
+    )
+    cta_label = models.CharField(
+        max_length=20, choices=ProductCtaLabel.choices, null=True, blank=True
+    )
+    cta_destination = models.CharField(max_length=2048, null=True, blank=True)
     # manual position inside its category (see products.catalog.product_display_ordering)
     order = models.PositiveIntegerField(default=0)
     #
@@ -152,6 +172,23 @@ class Product(SlugAllocationMixin, models.Model):
                 fields=['business', 'slug'],
                 condition=models.Q(category__isnull=True),
                 name='unique_uncategorized_product_slug_per_business',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        cta_enabled=False,
+                        cta_type__isnull=True,
+                        cta_label__isnull=True,
+                        cta_destination__isnull=True,
+                    )
+                    | models.Q(
+                        cta_enabled=True,
+                        cta_type__isnull=False,
+                        cta_label__isnull=False,
+                        cta_destination__isnull=False,
+                    )
+                ),
+                name='product_cta_complete_or_disabled',
             ),
         ]
 

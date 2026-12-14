@@ -25,6 +25,7 @@ PRODUCT_DETAIL_KEYS = {
     'promotion_starts_at', 'promotion_ends_at', 'promotion_status', 'business',
     'variants', 'addons', 'media', 'model_3d',
     'featured_ingredients', 'presentation', 'allergens', 'celiac_info',
+    'cta_enabled', 'cta_type', 'cta_label', 'cta_destination',
     'primary_price', 'secondary_price', 'primary_price_with_discount', 'secondary_price_with_discount',
 }
 CATALOG_GROUP_KEYS = {

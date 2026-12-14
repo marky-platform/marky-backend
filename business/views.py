@@ -56,11 +56,24 @@ class BusinessProfileViewSet(mixins.CreateModelMixin,
 
 @extend_schema(tags=['Business'])
 class BranchAttributeListView(generics.ListAPIView):
+    """Atributos que puede elegir el negocio autenticado, según su tipo.
+
+    El tipo sale siempre del perfil guardado, nunca del cliente. Un superadmin
+    sin perfil de negocio ve el catálogo completo.
+    """
     permission_classes = [IsBusinessOrSuperAdmin]
-    queryset = BranchAttribute.objects.all()
     serializer_class = BranchAttributeSerializer
     filter_backends = [filters.SearchFilter]
     search_fields = ['name']
+
+    def get_queryset(self):
+        try:
+            business_type = self.request.user.business_profile.business_type
+        except BusinessProfile.DoesNotExist:
+            if self.request.user.is_superuser:
+                return BranchAttribute.objects.order_by('id')
+            return BranchAttribute.objects.none()
+        return BranchAttribute.objects.for_business_type(business_type)
 
 
 @extend_schema(tags=['Business'])
@@ -198,6 +211,9 @@ class SocialMediaLinkBulkUpdateView(APIView):
         serializer = SocialMediaLinksReplaceSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         channels = serializer.validated_data['channels']
+        whatsapp_destinations = {
+            entry['url'] for entry in channels if entry['platform'] == 'whatsapp'
+        }
 
         order_by_platform = {}
         new_links = []
@@ -217,6 +233,27 @@ class SocialMediaLinkBulkUpdateView(APIView):
             with transaction.atomic():
                 business_profile.social_links.all().delete()
                 created_links = SocialMediaLink.objects.bulk_create(new_links)
+                # Product CTAs store the normalized number rather than the
+                # SocialMediaLink id because this endpoint recreates every row.
+                # Removing a number therefore disables every product CTA that
+                # can no longer resolve to a configured destination.
+                from products.models import Product, ProductCtaType
+
+                stale_ctas = Product.objects.filter(
+                    business=business_profile,
+                    cta_enabled=True,
+                    cta_type=ProductCtaType.WHATSAPP,
+                )
+                if whatsapp_destinations:
+                    stale_ctas = stale_ctas.exclude(
+                        cta_destination__in=whatsapp_destinations
+                    )
+                stale_ctas.update(
+                    cta_enabled=False,
+                    cta_type=None,
+                    cta_label=None,
+                    cta_destination=None,
+                )
         except IntegrityError:
             logger.exception(
                 "Integrity error replacing social links for user %s", request.user.id
@@ -370,7 +407,8 @@ class BusinessProfileHomePageView(APIView):
     
     **Fields:**
     - `description`: Business profile description (optional)
-    - `headquarter_attributes`: List of attribute IDs for the headquarter branch (optional)
+    - `headquarter_attributes`: List of attribute IDs for the headquarter branch (optional).
+      At most 6, without duplicates, all active and available for the business type.
     
     **Example requests:**
     
@@ -421,16 +459,22 @@ class BusinessProfileUpdateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        # Validate request data using serializer
-        serializer = BusinessProfileUpdateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        
-        validated_data = serializer.validated_data
         updated_fields = []
-        
+
         try:
             with transaction.atomic():
+                # El bloqueo evita que un cambio de tipo simultáneo deje
+                # atributos validados contra el tipo anterior.
+                business_profile = BusinessProfile.objects.select_for_update().get(
+                    pk=business_profile.pk
+                )
+                serializer = BusinessProfileUpdateSerializer(
+                    data=request.data, context={'business': business_profile}
+                )
+                if not serializer.is_valid():
+                    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                validated_data = serializer.validated_data
+
                 # Update description if provided
                 if 'description' in validated_data:
                     business_profile.description = validated_data['description']

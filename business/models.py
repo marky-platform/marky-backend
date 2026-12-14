@@ -2,7 +2,7 @@ import os
 from decimal import Decimal
 
 from django.core.validators import MinValueValidator
-from django.db import models
+from django.db import models, transaction
 from django.db.models.functions import Lower
 from django.contrib.auth import get_user_model
 from cities_light.models import City
@@ -96,7 +96,31 @@ class BusinessProfile(models.Model):
     def save(self, *args, **kwargs):
         if self.business_id:
             self.business_id = self.business_id.lower()
-        super().save(*args, **kwargs)
+        update_fields = kwargs.get('update_fields')
+        with transaction.atomic():
+            # Se compara contra la fila guardada para cubrir todas las vías de
+            # cambio de tipo (API de cuenta, perfil, Django Admin).
+            type_changed = (
+                self.pk is not None
+                and (update_fields is None or 'business_type' in update_fields)
+                and BusinessProfile.objects.filter(pk=self.pk)
+                .exclude(business_type=self.business_type).exists()
+            )
+            super().save(*args, **kwargs)
+            if type_changed:
+                self.remove_incompatible_branch_attributes()
+
+    def remove_incompatible_branch_attributes(self):
+        """Quita de las sucursales los atributos no disponibles para el tipo actual.
+
+        Los atributos inactivos pero disponibles se conservan: no se muestran,
+        y vuelven al reactivarlos.
+        """
+        Branch.attributes.through.objects.filter(branch__business=self).exclude(
+            branchattribute__in=BranchAttribute.objects.filter(
+                availabilities__business_type=self.business_type
+            )
+        ).delete()
 
     def __str__(self):
         return f"{self.business_id} - {self.user}"
@@ -153,8 +177,49 @@ class SocialMediaLink(models.Model):
         return f"{self.business.business_id} – {self.get_platform_display()}"
 
 
+class BranchAttributeQuerySet(models.QuerySet):
+
+    def for_business_type(self, business_type):
+        """Catálogo activo de un tipo de negocio, en el orden configurado."""
+        return self.filter(
+            is_active=True, availabilities__business_type=business_type
+        ).order_by('availabilities__position', 'id')
+
+
 class BranchAttribute(models.Model):
+    # Cantidad máxima de atributos que puede mostrar un negocio.
+    MAX_SELECTED = 6
+
+    # Claves que el frontend sabe dibujar (ver businessAttributeIcons.ts).
+    ICON_KEY_CHOICES = (
+        ('wifi', 'Wi-Fi'),
+        ('parking', 'Estacionamiento'),
+        ('valet-parking', 'Valet parking'),
+        ('pet-friendly', 'Mascotas'),
+        ('coworking', 'Coworking'),
+        ('delivery', 'Delivery'),
+        ('in-store-pickup', 'Retiro en local'),
+        ('digital-payment', 'Pago digital'),
+        ('reservations', 'Reservas'),
+        ('made-to-order', 'Por encargo'),
+        ('advance-order', 'Pedido anticipado'),
+        ('pickup', 'PickUp'),
+        ('events-catering', 'Eventos y catering'),
+        ('customizable', 'Personalizable'),
+        ('pos', 'POS'),
+        ('own-production', 'Producción propia'),
+        ('default', 'Genérico'),
+    )
+
+    code = models.SlugField(
+        max_length=50, unique=True,
+        help_text="Identificador estable. No debe cambiar una vez creado.",
+    )
     name = models.CharField(max_length=50, unique=True)
+    icon_key = models.CharField(max_length=30, choices=ICON_KEY_CHOICES, default='default')
+    is_active = models.BooleanField(default=True)
+
+    objects = BranchAttributeQuerySet.as_manager()
 
     def __str__(self):
         return self.name
@@ -162,6 +227,31 @@ class BranchAttribute(models.Model):
     class Meta:
         verbose_name = "Atributo de Sucursal"
         verbose_name_plural = "Atributos de Sucursal"
+
+
+class BranchAttributeAvailability(models.Model):
+    """Tipos de negocio que pueden elegir un atributo, y en qué posición."""
+    attribute = models.ForeignKey(
+        BranchAttribute, on_delete=models.CASCADE, related_name='availabilities'
+    )
+    business_type = models.CharField(
+        max_length=20, choices=BusinessProfile.BUSINESS_TYPE_CHOICES
+    )
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['business_type', 'position', 'attribute_id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['attribute', 'business_type'],
+                name='uniq_attribute_availability_type',
+            ),
+        ]
+        verbose_name = "Disponibilidad por tipo de negocio"
+        verbose_name_plural = "Disponibilidad por tipo de negocio"
+
+    def __str__(self):
+        return f"{self.attribute} – {self.get_business_type_display()}"
 
 
 class BranchBenefit(models.Model):

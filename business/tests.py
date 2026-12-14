@@ -1,10 +1,17 @@
 from decimal import Decimal
+from unittest.mock import patch
 
-from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, connection, transaction
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TestCase, TransactionTestCase, override_settings
 from utils.tests_base import MarkyAPITestCase
 from business.management.commands.seed import Command
-from business.models import Currency, BusinessProfile, SocialMediaLink, Branch, BranchAttribute
+from business.models import (
+    Currency, BusinessProfile, SocialMediaLink, Branch, BranchAttribute,
+)
+
+User = get_user_model()
 
 
 class TestBusinessProfileTenancy(MarkyAPITestCase):
@@ -350,7 +357,7 @@ class BusinessLocationUrlTests(MarkyAPITestCase):
         cls.user, cls.profile = cls.make_user(
             'biz_locations', 'biz_locations@test.com'
         )
-        cls.attribute = BranchAttribute.objects.create(name='Wifi test')
+        cls.attribute = BranchAttribute.objects.get(code='wifi')
 
     def setUp(self):
         self.client_ = self.auth_client(self.user)
@@ -448,7 +455,7 @@ class BusinessLocationUrlTests(MarkyAPITestCase):
         home = self.client_.get(self.HOME_URL)
         self.assertEqual(
             [a['name'] for a in home.data['headquarter_attributes']],
-            ['Wifi test'],
+            ['Red Wi-Fi'],
         )
 
     def test_cannot_overwrite_the_technical_headquarter_by_id(self):
@@ -698,3 +705,262 @@ class TestBusinessProfileCreateValidation(MarkyAPITestCase):
     def test_create_with_secondary_currency_and_rate_succeeds(self):
         response = self._post(self.fresh, secondary_currency=self.secondary_currency.id, exchange_rate='7500')
         self.assertEqual(response.status_code, 201, response.data)
+
+
+class BranchAttributeCatalogTests(MarkyAPITestCase):
+    LIST_URL = '/api/v1/business/branch_attributes/'
+    UPDATE_URL = '/api/v1/business/update/'
+    HOME_URL = '/api/v1/business/home-page/'
+    ACCOUNT_URL = '/api/v1/business/account-info/'
+
+    COMMERCIAL = [
+        'Red Wi-Fi', 'Estacionamiento', 'Valet Parking', 'Pet Friendly',
+        'Coworking', 'Delivery', 'Retiro en local', 'Pago digital', 'Reservas',
+    ]
+    ENTREPRENEUR = [
+        'Pedidos por encargo', 'Pedido anticipado', 'PickUp',
+        'Eventos y catering', 'Personalizable', 'Pago digital', 'POS',
+        'Producción propia',
+    ]
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.shop, cls.shop_profile = cls.make_user('shop', 'shop@test.com')
+        cls.maker, cls.maker_profile = cls.make_user('maker', 'maker@test.com')
+        BusinessProfile.objects.filter(pk=cls.maker_profile.pk).update(
+            business_type='entrepreneur'
+        )
+
+    def _ids(self, *codes):
+        ids = dict(BranchAttribute.objects.values_list('code', 'id'))
+        return [ids[code] for code in codes]
+
+    def _names(self, user, **params):
+        response = self.auth_client(user).get(self.LIST_URL, params)
+        self.assertEqual(response.status_code, 200)
+        return [item['name'] for item in response.data['results']]
+
+    def _save(self, user, ids):
+        return self.auth_client(user).patch(
+            self.UPDATE_URL, {'headquarter_attributes': ids}, format='json'
+        )
+
+    def _selected_codes(self, profile):
+        return set(BranchAttribute.objects.filter(
+            branches__business=profile
+        ).values_list('code', flat=True))
+
+    def test_each_type_receives_its_own_catalog_in_order(self):
+        self.assertEqual(self._names(self.shop), self.COMMERCIAL)
+        self.assertEqual(self._names(self.maker), self.ENTREPRENEUR)
+
+    def test_client_cannot_choose_the_business_type(self):
+        self.assertEqual(
+            self._names(self.shop, business_type='entrepreneur'), self.COMMERCIAL
+        )
+
+    def test_digital_payment_is_a_single_shared_record(self):
+        attribute = BranchAttribute.objects.get(name='Pago digital')
+        self.assertEqual(
+            set(attribute.availabilities.values_list('business_type', flat=True)),
+            {'commercial', 'entrepreneur'},
+        )
+
+    def test_list_exposes_stable_metadata(self):
+        first = self.auth_client(self.shop).get(self.LIST_URL).data['results'][0]
+        self.assertEqual(set(first), {'id', 'code', 'name', 'icon_key'})
+        self.assertEqual((first['code'], first['icon_key']), ('wifi', 'wifi'))
+
+    def test_configured_position_drives_the_order(self):
+        BranchAttribute.objects.get(code='reservations').availabilities.filter(
+            business_type='commercial'
+        ).update(position=0)
+        self.assertEqual(self._names(self.shop)[0], 'Reservas')
+
+    def test_inactive_attributes_are_excluded_and_rejected(self):
+        BranchAttribute.objects.filter(code='wifi').update(is_active=False)
+
+        self.assertNotIn('Red Wi-Fi', self._names(self.shop))
+        response = self._save(self.shop, self._ids('wifi'))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('headquarter_attributes', response.data)
+
+    def test_deactivated_selection_is_hidden_from_home_and_public_profile(self):
+        self._save(self.shop, self._ids('wifi', 'parking'))
+        BranchAttribute.objects.filter(code='wifi').update(is_active=False)
+
+        home = self.auth_client(self.shop).get(self.HOME_URL)
+        public = self.client.get('/api/v1/public/business/shop/')
+
+        for response in (home, public):
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                [a['code'] for a in response.data['headquarter_attributes']],
+                ['parking'],
+            )
+
+    def test_accepts_six_and_rejects_seven(self):
+        codes = [
+            'wifi', 'parking', 'valet-parking', 'pet-friendly', 'coworking',
+            'delivery', 'reservations',
+        ]
+        self.assertEqual(self._save(self.shop, self._ids(*codes[:6])).status_code, 200)
+
+        response = self._save(self.shop, self._ids(*codes))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('headquarter_attributes', response.data)
+        self.assertEqual(self._selected_codes(self.shop_profile), set(codes[:6]))
+
+    def test_rejects_duplicate_unknown_and_wrong_type_ids(self):
+        for ids in (
+            self._ids('wifi', 'wifi'), [999999], self._ids('pos'),
+        ):
+            response = self._save(self.shop, ids)
+            self.assertEqual(response.status_code, 400, ids)
+            self.assertIn('headquarter_attributes', response.data)
+        self.assertEqual(self._selected_codes(self.shop_profile), set())
+
+    def test_type_change_keeps_shared_and_drops_incompatible(self):
+        self._save(self.shop, self._ids('wifi', 'digital-payment'))
+
+        response = self.auth_client(self.shop).patch(
+            self.ACCOUNT_URL, {'business_type': 'entrepreneur'}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self._selected_codes(self.shop_profile), {'digital-payment'}
+        )
+
+    def test_type_change_through_the_profile_endpoint_also_reconciles(self):
+        self._save(self.shop, self._ids('wifi', 'digital-payment'))
+
+        response = self.auth_client(self.shop).patch(
+            f'/api/v1/business/business_profile/{self.shop_profile.pk}/',
+            {'business_type': 'entrepreneur'}, format='json',
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            self._selected_codes(self.shop_profile), {'digital-payment'}
+        )
+
+    def test_type_change_does_not_touch_other_businesses(self):
+        other, other_profile = self.make_user('other', 'other@test.com')
+        self._save(other, self._ids('wifi'))
+
+        profile = BusinessProfile.objects.get(pk=self.shop_profile.pk)
+        profile.business_type = 'entrepreneur'
+        profile.save()
+
+        self.assertEqual(self._selected_codes(other_profile), {'wifi'})
+
+    def test_failed_reconciliation_rolls_back_the_type_change(self):
+        profile = BusinessProfile.objects.get(pk=self.shop_profile.pk)
+        profile.business_type = 'entrepreneur'
+
+        with patch.object(
+            BusinessProfile, 'remove_incompatible_branch_attributes',
+            side_effect=IntegrityError,
+        ), self.assertRaises(IntegrityError):
+            profile.save()
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.business_type, 'commercial')
+
+    def test_superuser_without_profile_sees_the_whole_catalog(self):
+        admin = User.objects.create_superuser(
+            username='root', email='root@test.com', password='TestPass123!',
+        )
+        self.assertEqual(
+            len(self._names(admin)), BranchAttribute.objects.count()
+        )
+
+    def test_business_without_profile_gets_nothing(self):
+        user, _ = self.make_user('noprofile', 'np@test.com', with_profile=False)
+        self.assertEqual(self._names(user), [])
+
+    # El test runner usa DEBUG=False: sin collectstatic no hay manifiesto.
+    @override_settings(STORAGES={
+        'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+        'staticfiles': {
+            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'
+        },
+    })
+    def test_django_admin_keeps_the_code_read_only(self):
+        admin = User.objects.create_superuser(
+            username='root', email='root@test.com', password='TestPass123!',
+        )
+        self.client.force_login(admin)
+        attribute = BranchAttribute.objects.get(code='wifi')
+
+        add = self.client.get('/admin/business/branchattribute/add/')
+        change = self.client.get(
+            f'/admin/business/branchattribute/{attribute.pk}/change/'
+        )
+        listing = self.client.get('/admin/business/branchattribute/')
+
+        self.assertEqual(
+            [add.status_code, change.status_code, listing.status_code],
+            [200, 200, 200],
+        )
+        self.assertContains(add, 'name="code"')
+        self.assertNotContains(change, 'name="code"')
+
+
+class AttributeCatalogMigrationTests(TransactionTestCase):
+    """0012 sobre datos existentes: conserva ids y selecciones."""
+
+    BEFORE = [('business', '0010_branch_single_headquarter')]
+
+    def _migrate(self, targets):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(targets)
+        return executor.loader.project_state(targets).apps
+
+    def tearDown(self):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
+
+    def test_renames_merges_and_preserves_existing_attributes(self):
+        apps = self._migrate(self.BEFORE)
+        Attribute = apps.get_model('business', 'BranchAttribute')
+        Attribute.objects.all().delete()
+        wifi = Attribute.objects.create(name='Wifi')
+        pets = Attribute.objects.create(name='Pet friendly')
+        variant = Attribute.objects.create(name='Red Wi-Fi')
+        custom = Attribute.objects.create(name='Terraza')
+
+        # La tabla de usuarios sigue al día (solo se revierte `business`).
+        user = User.objects.create_user(username='legacy', email='legacy@test.com')
+        currency, _ = apps.get_model('business', 'Currency').objects.get_or_create(
+            code='USD', defaults={'name': 'Dólar'}
+        )
+        profile = apps.get_model('business', 'BusinessProfile').objects.create(
+            user_id=user.pk, business_id='legacy', primary_currency=currency
+        )
+        branch = apps.get_model('business', 'Branch').objects.create(
+            business=profile, name='Casa Matriz', address='x', is_headquarter=True
+        )
+        branch.attributes.add(variant, pets, custom)
+
+        apps = self._migrate([('business', '0013_branchattribute_code_unique')])
+        Attribute = apps.get_model('business', 'BranchAttribute')
+
+        self.assertEqual(Attribute.objects.get(code='wifi').pk, wifi.pk)
+        self.assertEqual(Attribute.objects.get(code='wifi').name, 'Red Wi-Fi')
+        self.assertEqual(Attribute.objects.get(code='pet-friendly').pk, pets.pk)
+        self.assertEqual(Attribute.objects.get(pk=custom.pk).code, 'terraza')
+        self.assertFalse(
+            Attribute.objects.get(pk=custom.pk).availabilities.exists()
+        )
+        branch = apps.get_model('business', 'Branch').objects.get(pk=branch.pk)
+        self.assertEqual(
+            set(branch.attributes.values_list('pk', flat=True)),
+            {wifi.pk, pets.pk, custom.pk},
+        )
+        self.assertEqual(Attribute.objects.count(), 17)
