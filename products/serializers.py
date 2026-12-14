@@ -1,11 +1,18 @@
 from collections.abc import Mapping
+import re
 
 from rest_framework import serializers
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import URLValidator
 from django.db import transaction, IntegrityError
 from decimal import Decimal
 
+from business.models import SocialMediaLink
 from . import product_extras
-from .models import Product, ProductCategory, ProductVariant, ProductAddon, ProductMedia, Product3DModel
+from .models import (
+    Product, ProductCategory, ProductVariant, ProductAddon, ProductMedia,
+    Product3DModel, ProductCtaLabel, ProductCtaType,
+)
 from utils.uploads import file_extension, force_content_type, EXTENSION_TYPES
 from .validators import (
     validate_media_extension, validate_media_size, validate_media_content, validate_glb_file, validate_usdz_file,
@@ -415,6 +422,7 @@ class ProductSerializer(ProductPriceMixin, serializers.ModelSerializer):
             'promotion_starts_at', 'promotion_ends_at', 'promotion_status', 'business',
             'variants', 'addons', 'media', 'model_3d',
             'featured_ingredients', 'presentation', 'allergens', 'celiac_info',
+            'cta_enabled', 'cta_type', 'cta_label', 'cta_destination',
             # Human-readable prices for the business context
             'primary_price', 'secondary_price',
             # Human-readable discounted prices
@@ -684,6 +692,7 @@ class ProductInputSerializer(serializers.ModelSerializer):
             'promotion_starts_at', 'promotion_ends_at',
             'variants', 'addons', 'media', 'model_3d', 'is_available',
             'featured_ingredients', 'presentation', 'allergens', 'celiac_info',
+            'cta_enabled', 'cta_type', 'cta_label', 'cta_destination',
         ]
         # DRF >= 3.18 turns single-field *conditional* UniqueConstraints
         # (unique_*_stopper_per_category) into UniqueTogetherValidators that
@@ -715,6 +724,7 @@ class ProductInputSerializer(serializers.ModelSerializer):
     )
     # Free-text CSV fields: only "" clears ("null"/"none" may be a real value).
     _CLEARABLE_CSV_FIELDS = ('featured_ingredients', 'allergens')
+    _CLEARABLE_CTA_FIELDS = ('cta_type', 'cta_label', 'cta_destination')
 
     def to_internal_value(self, data):
         data = data.copy()
@@ -735,6 +745,11 @@ class ProductInputSerializer(serializers.ModelSerializer):
                     data[field] = 'true' if raw else 'false'
                 elif isinstance(raw, int):
                     data[field] = str(raw)
+        for field in self._CLEARABLE_CTA_FIELDS:
+            if field in data:
+                raw = data.get(field)
+                if isinstance(raw, str) and raw.strip().lower() in ('', 'null', 'none'):
+                    data[field] = None
         return super().to_internal_value(data)
 
     def to_representation(self, instance):
@@ -804,6 +819,90 @@ class ProductInputSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'error': self.STOPPER_CONFLICT_MESSAGES[stopper]
             })
+
+        cta_fields = ('cta_enabled', 'cta_type', 'cta_label', 'cta_destination')
+        if any(field in attrs for field in cta_fields):
+            enabled = attrs.get(
+                'cta_enabled', getattr(self.instance, 'cta_enabled', False)
+            )
+            if not enabled:
+                attrs.update({
+                    'cta_enabled': False,
+                    'cta_type': None,
+                    'cta_label': None,
+                    'cta_destination': None,
+                })
+            else:
+                cta_type = attrs.get(
+                    'cta_type', getattr(self.instance, 'cta_type', None)
+                )
+                cta_label = attrs.get(
+                    'cta_label', getattr(self.instance, 'cta_label', None)
+                )
+                destination = attrs.get(
+                    'cta_destination', getattr(self.instance, 'cta_destination', None)
+                )
+
+                field_errors = {}
+                if not cta_type:
+                    field_errors['cta_type'] = 'Selecciona WhatsApp o Enlace externo.'
+                if not cta_label:
+                    field_errors['cta_label'] = 'Selecciona el texto del botón.'
+                if not destination:
+                    field_errors['cta_destination'] = 'Selecciona o ingresa un destino.'
+                if field_errors:
+                    raise serializers.ValidationError(field_errors)
+
+                allowed_labels = {
+                    ProductCtaType.WHATSAPP: {
+                        ProductCtaLabel.ORDER_WHATSAPP,
+                        ProductCtaLabel.INTERESTED,
+                        ProductCtaLabel.MORE_INFO,
+                    },
+                    ProductCtaType.EXTERNAL_LINK: {
+                        ProductCtaLabel.INTERESTED,
+                        ProductCtaLabel.MORE_INFO,
+                        ProductCtaLabel.BUY_NOW,
+                    },
+                }
+                if cta_label not in allowed_labels.get(cta_type, set()):
+                    raise serializers.ValidationError({
+                        'cta_label': 'El texto seleccionado no corresponde al tipo de CTA.'
+                    })
+
+                destination = str(destination).strip()
+                if cta_type == ProductCtaType.WHATSAPP:
+                    destination = re.sub(r'\D', '', destination)
+                    request = self.context.get('request')
+                    business = (
+                        request.user.business_profile
+                        if request is not None and hasattr(request.user, 'business_profile')
+                        else getattr(self.instance, 'business', None)
+                    )
+                    if (
+                        business is None
+                        or not SocialMediaLink.objects.filter(
+                            business=business,
+                            platform='whatsapp',
+                            url=destination,
+                        ).exists()
+                    ):
+                        raise serializers.ValidationError({
+                            'cta_destination': 'Selecciona un número de WhatsApp configurado en tu negocio.'
+                        })
+                elif cta_type == ProductCtaType.EXTERNAL_LINK:
+                    validator = URLValidator(schemes=['http', 'https'])
+                    try:
+                        validator(destination)
+                    except DjangoValidationError:
+                        raise serializers.ValidationError({
+                            'cta_destination': 'Ingresa una URL válida que comience con http:// o https://.'
+                        })
+                else:
+                    raise serializers.ValidationError({
+                        'cta_type': 'Selecciona WhatsApp o Enlace externo.'
+                    })
+                attrs['cta_destination'] = destination
 
         # Resolve against self.instance so a partial update that only sends
         # one of the two dates is still checked against the other's stored
@@ -1068,5 +1167,4 @@ class ProductInputSerializer(serializers.ModelSerializer):
         self._apply_model_3d(instance, model_3d_data)
 
         return instance
-
 

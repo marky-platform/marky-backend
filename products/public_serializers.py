@@ -1,9 +1,13 @@
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import URLValidator
 from rest_framework import serializers
 
-from .models import ProductAddon, ProductVariant
+from business.models import SocialMediaLink
+from .models import (
+    ProductAddon, ProductVariant, ProductCtaLabel, ProductCtaType,
+)
 from .product_extras import validate_celiac_info, validate_presentation
 from .promotions import resolve_effective_promotion, ACTIVE as PROMOTION_ACTIVE
 from .serializers import (
@@ -65,6 +69,7 @@ class PublicProductSerializer(ProductPriceMixin, serializers.Serializer):
     allergens = serializers.CharField(read_only=True, allow_null=True)
     presentation = serializers.SerializerMethodField()
     celiac_info = serializers.SerializerMethodField()
+    cta = serializers.SerializerMethodField()
 
     multibuy_option = serializers.SerializerMethodField()
     discount_percentage = serializers.SerializerMethodField()
@@ -92,6 +97,57 @@ class PublicProductSerializer(ProductPriceMixin, serializers.Serializer):
 
     def get_celiac_info(self, obj):
         return self._sanitized(validate_celiac_info, obj.celiac_info)
+
+    def get_cta(self, obj):
+        """Expose only a complete CTA whose destination is still usable."""
+        if not (
+            obj.cta_enabled
+            and obj.cta_type
+            and obj.cta_label
+            and obj.cta_destination
+        ):
+            return None
+
+        allowed_labels = {
+            ProductCtaType.WHATSAPP: {
+                ProductCtaLabel.ORDER_WHATSAPP,
+                ProductCtaLabel.INTERESTED,
+                ProductCtaLabel.MORE_INFO,
+            },
+            ProductCtaType.EXTERNAL_LINK: {
+                ProductCtaLabel.INTERESTED,
+                ProductCtaLabel.MORE_INFO,
+                ProductCtaLabel.BUY_NOW,
+            },
+        }
+        if obj.cta_label not in allowed_labels.get(obj.cta_type, set()):
+            return None
+
+        if obj.cta_type == ProductCtaType.WHATSAPP:
+            if not SocialMediaLink.objects.filter(
+                business_id=obj.business_id,
+                platform='whatsapp',
+                url=obj.cta_destination,
+            ).exists():
+                return None
+        elif obj.cta_type == ProductCtaType.EXTERNAL_LINK:
+            try:
+                URLValidator(schemes=['http', 'https'])(obj.cta_destination)
+            except DjangoValidationError:
+                return None
+        else:
+            return None
+
+        label_text = ProductCtaLabel(obj.cta_label).label
+        data = {
+            'type': obj.cta_type,
+            'label': obj.cta_label,
+            'label_text': label_text,
+            'destination': obj.cta_destination,
+        }
+        if obj.cta_type == ProductCtaType.WHATSAPP:
+            data['message'] = f'{label_text}: {obj.name}'
+        return data
 
     def _get_promotion_bundle(self, obj):
         cache = self.context.setdefault('_promotion_cache', {})

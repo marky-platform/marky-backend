@@ -211,6 +211,9 @@ class SocialMediaLinkBulkUpdateView(APIView):
         serializer = SocialMediaLinksReplaceSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         channels = serializer.validated_data['channels']
+        whatsapp_destinations = {
+            entry['url'] for entry in channels if entry['platform'] == 'whatsapp'
+        }
 
         order_by_platform = {}
         new_links = []
@@ -230,6 +233,27 @@ class SocialMediaLinkBulkUpdateView(APIView):
             with transaction.atomic():
                 business_profile.social_links.all().delete()
                 created_links = SocialMediaLink.objects.bulk_create(new_links)
+                # Product CTAs store the normalized number rather than the
+                # SocialMediaLink id because this endpoint recreates every row.
+                # Removing a number therefore disables every product CTA that
+                # can no longer resolve to a configured destination.
+                from products.models import Product, ProductCtaType
+
+                stale_ctas = Product.objects.filter(
+                    business=business_profile,
+                    cta_enabled=True,
+                    cta_type=ProductCtaType.WHATSAPP,
+                )
+                if whatsapp_destinations:
+                    stale_ctas = stale_ctas.exclude(
+                        cta_destination__in=whatsapp_destinations
+                    )
+                stale_ctas.update(
+                    cta_enabled=False,
+                    cta_type=None,
+                    cta_label=None,
+                    cta_destination=None,
+                )
         except IntegrityError:
             logger.exception(
                 "Integrity error replacing social links for user %s", request.user.id
