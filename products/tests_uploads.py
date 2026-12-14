@@ -219,6 +219,22 @@ class TestMediaUploadSecurityAPI(MediaRootMixin, MarkyAPITestCase):
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual(Product.objects.get(name='P').media.get().media_type, ProductMedia.VIDEO)
 
+    def test_hevc_video_rejected_through_api(self):
+        response = self._post(**{
+            'media[0][file]': _upload('IMG_0001.mov', HEVC_MOV_BYTES, 'video/quicktime'),
+            'media[0][media_type]': 'video',
+        })
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn('HEVC', response.content.decode())
+        self.assertFalse(Product.objects.filter(name='P').exists())
+
+    def test_h264_mov_accepted_through_api(self):
+        response = self._post(**{
+            'media[0][file]': _upload('IMG_0001.mov', MOV_BYTES, 'video/quicktime'),
+            'media[0][media_type]': 'video',
+        })
+        self.assertEqual(response.status_code, 201, response.content)
+
     def test_new_media_without_file_rejected(self):
         response = self._post(**{'media[0][media_type]': 'image'})
         self.assertEqual(response.status_code, 400, response.content)
