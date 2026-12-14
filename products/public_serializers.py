@@ -148,6 +148,8 @@ class PublicProductSerializer(ProductPriceMixin, serializers.Serializer):
         if obj.cta_type == ProductCtaType.WHATSAPP:
             if obj.cta_label == ProductCtaLabel.ORDER_WHATSAPP:
                 data['message'] = f'Quiero hacer un pedido: {obj.name}'
+            elif obj.cta_label == ProductCtaLabel.MORE_INFO:
+                data['message'] = f'Quiero más información sobre: {obj.name}'
             else:
                 data['message'] = f'{label_text}: {obj.name}'
         return data
