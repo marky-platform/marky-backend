@@ -1,6 +1,8 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 import uuid
 
+from cities_light.models import City, Country
+from django.test import override_settings
 from django.utils import timezone
 
 from analytics.services import build_pulse
@@ -58,7 +60,7 @@ class PulseTests(AnalyticsTestCase):
             'generated_at', 'timezone', 'days', 'period',
             'today', 'history', 'sources', 'actions', 'top_products',
         })
-        self.assertEqual(data['timezone'], 'America/Asuncion')
+        self.assertEqual(data['timezone'], 'America/Caracas')
         self.assertEqual(data['today'], {'visits': 0, 'unique_visitors': 0, 'last_visit_at': None})
         self.assertEqual(len(data['history']), 7)
         self.assertTrue(all(h['visits'] == 0 for h in data['history']))
@@ -99,18 +101,18 @@ class PulseTests(AnalyticsTestCase):
         pulse = build_pulse(self.biz_a, now=now)
         self.assertEqual(pulse['today']['visits'], 3)
         self.assertEqual(pulse['today']['unique_visitors'], 2)
-        self.assertEqual(pulse['today']['last_visit_at'], '2026-10-23T15:45:00Z')  # 12:45 -03
+        self.assertEqual(pulse['today']['last_visit_at'], '2026-10-23T16:45:00Z')  # 12:45 -04
 
     def test_last_visit_not_limited_to_today(self):
         now = local(2026, 10, 23, 13, 0)
         self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 9, 1, 10))
         pulse = build_pulse(self.biz_a, now=now)
         self.assertEqual(pulse['today']['visits'], 0)
-        self.assertEqual(pulse['today']['last_visit_at'], '2026-09-01T13:00:00Z')
+        self.assertEqual(pulse['today']['last_visit_at'], '2026-09-01T14:00:00Z')
 
     def test_history_zero_filled_and_midnight_bucketing(self):
         now = local(2026, 10, 23, 13, 0)
-        # 23:59 y 00:01 locales caen en días distintos, aunque en UTC ambos son "día siguiente" (02:59 / 03:01)
+        # 23:59 y 00:01 locales caen en días distintos, aunque en UTC ambos son "día siguiente" (03:59 / 04:01)
         self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 21, 23, 59))
         self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 22, 0, 1))
         self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 17, 0, 0))   # primer día de la ventana
@@ -121,7 +123,7 @@ class PulseTests(AnalyticsTestCase):
         self.assertEqual([h['visits'] for h in history], [1, 0, 0, 0, 1, 1, 0])
 
     def test_today_boundary_uses_local_midnight(self):
-        # 22:30 UTC-3 del 22/10 = 01:30 UTC del 23/10: sigue siendo "ayer" para el negocio
+        # 22:30 UTC-4 del 22/10 = 02:30 UTC del 23/10: sigue siendo "ayer" para el negocio
         now = local(2026, 10, 23, 0, 30)
         self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 22, 22, 30))
         self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 23, 0, 10))
@@ -171,7 +173,7 @@ class PulseTests(AnalyticsTestCase):
         pulse = build_pulse(self.biz_a, now=now)
         self.assertEqual(pulse['sources'], {'public_link': 1, 'qr': 1})
         self.assertEqual(pulse['today'], {
-            'visits': 2, 'unique_visitors': 2, 'last_visit_at': '2026-10-23T13:00:00Z'})
+            'visits': 2, 'unique_visitors': 2, 'last_visit_at': '2026-10-23T14:00:00Z'})
         self.assertEqual([h['visits'] for h in pulse['history']][-2:], [0, 2])
         self.assertEqual(pulse['actions']['cta'], 1)
         self.assertEqual(pulse['top_products'][0]['views'], 1)
@@ -286,3 +288,56 @@ class PulseTests(AnalyticsTestCase):
         with CaptureQueriesContext(connection) as big:
             client.get(URL)
         self.assertEqual(len(small), len(big))
+
+
+class PulseTimeZoneTests(AnalyticsTestCase):
+    # 03:30 UTC del 23/10: en Caracas (-04) es el 22 a las 23:30; en Asunción (-03), el 23 a las 00:30.
+    NOW = datetime(2026, 10, 23, 3, 30, tzinfo=dt_timezone.utc)
+
+    def set_city(self, code2, tz_name, name='Ciudad'):
+        country, _ = Country.objects.get_or_create(code2=code2, defaults={'name': f'País {code2}'})
+        self.biz_a.city = City.objects.create(name=name, country=country, timezone=tz_name)
+        self.biz_a.save(update_fields=['city'])
+
+    def assert_zone(self, expected_zone, expected_today):
+        self.make_event(self.biz_a, 'catalog_visit', at=self.NOW)
+        pulse = build_pulse(self.biz_a, now=self.NOW)
+        self.assertEqual(pulse['timezone'], expected_zone)
+        self.assertEqual(pulse['period']['end'], expected_today)
+        self.assertEqual(pulse['history'][-1], {'date': expected_today, 'visits': 1})
+        self.assertEqual(pulse['today']['visits'], 1)
+
+    def test_business_in_caracas(self):
+        self.set_city('VE', 'America/Caracas', 'Caracas')
+        self.assert_zone('America/Caracas', '2026-10-22')
+
+    def test_business_in_paraguayan_city(self):
+        self.set_city('PY', 'America/Asuncion', 'Asunción')
+        self.assert_zone('America/Asuncion', '2026-10-23')
+
+    def test_business_without_city_uses_default(self):
+        self.assertIsNone(self.biz_a.city)
+        self.assert_zone('America/Caracas', '2026-10-22')
+
+    @override_settings(DEFAULT_BUSINESS_TIME_ZONE='America/Bogota')
+    def test_default_comes_from_setting(self):
+        self.assert_zone('America/Bogota', '2026-10-22')
+
+    def test_city_time_zone_wins_over_country_map(self):
+        self.set_city('PY', 'America/Bogota')
+        self.assert_zone('America/Bogota', '2026-10-22')
+
+    def test_missing_or_invalid_city_time_zone_falls_back_to_country(self):
+        for tz_name in (None, '', 'No/Existe', '../etc', 'America'):
+            with self.subTest(tz_name=tz_name):
+                self.set_city('PY', tz_name, f'Ciudad {tz_name!r}')
+                self.assertEqual(build_pulse(self.biz_a, now=self.NOW)['timezone'], 'America/Asuncion')
+
+    def test_unmapped_country_without_time_zone_uses_default(self):
+        self.set_city('AR', None)
+        self.assert_zone('America/Caracas', '2026-10-22')
+
+    def test_endpoint_returns_business_time_zone(self):
+        self.set_city('PY', 'America/Asuncion')
+        data = self.auth_client(self.user_a).get(URL).json()
+        self.assertEqual(data['timezone'], 'America/Asuncion')

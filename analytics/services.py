@@ -1,7 +1,7 @@
 import re
 from collections import defaultdict
 from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -154,8 +154,30 @@ TOP_PRODUCTS_LIMIT = 3
 DELETED_PRODUCT_NAME = 'Producto eliminado'
 
 
-def _business_tz():
-    return ZoneInfo(settings.TIME_ZONE)
+# Zona horaria por país (ISO alpha-2) cuando la ciudad no trae una válida.
+COUNTRY_TIME_ZONES = {
+    'VE': 'America/Caracas',
+    'PY': 'America/Asuncion',
+}
+
+
+def _zone_or_none(name):
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def _business_tz(business):
+    """Zona horaria del negocio: la de su ciudad, la de su país o la por defecto."""
+    city = business.city
+    if city is not None:
+        tz = _zone_or_none(city.timezone) or _zone_or_none(COUNTRY_TIME_ZONES.get(city.country.code2))
+        if tz is not None:
+            return tz
+    return ZoneInfo(settings.DEFAULT_BUSINESS_TIME_ZONE)
 
 
 def _iso_utc(value):
@@ -165,13 +187,13 @@ def _iso_utc(value):
 
 
 def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
-    """Métricas del widget "Pulse" de un negocio. Días en America/Asuncion.
+    """Métricas del widget "Pulse" de un negocio. Días en la zona horaria del negocio.
 
     Visitas/orígenes/acciones/top productos cubren la ventana de `days` días locales
     (hoy incluido); `today` cubre solo el día local actual. Las `catalog_visit` de
     origen `ar_qr` no cuentan como visita; vistas y clics de producto sí.
     """
-    tz = _business_tz()
+    tz = _business_tz(business)
     now = now or timezone.now()
     today = now.astimezone(tz).date()
     first_day = today - timedelta(days=days - 1)
@@ -212,7 +234,7 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
 
     return {
         'generated_at': _iso_utc(now),
-        'timezone': settings.TIME_ZONE,
+        'timezone': tz.key,
         'days': days,
         'period': {'start': first_day.isoformat(), 'end': today.isoformat()},
         'today': {
