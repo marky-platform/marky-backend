@@ -33,8 +33,32 @@ def _webp_bytes():
     return buf.getvalue()
 
 
-MP4_BYTES = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom' + b'\x00' * 32
-MOV_BYTES = b'\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ' + b'\x00' * 32
+def _box(typ, payload=b''):
+    return (8 + len(payload)).to_bytes(4, 'big') + typ + payload
+
+
+def _video_moov(codec=b'avc1', qt_data_handler=False):
+    """`moov` con una pista de video cuyo `stsd` declara `codec`. `qt_data_handler`
+    agrega el `hdlr` 'alis' que QuickTime pone dentro de `minf` (no es el tipo de pista)."""
+    hdlr = _box(b'hdlr', b'\x00' * 4 + b'mhlr' + b'vide' + b'\x00' * 12)
+    stsd = _box(b'stsd', b'\x00' * 4 + (1).to_bytes(4, 'big') + _box(codec, b'\x00' * 8))
+    minf_children = _box(b'stbl', stsd)
+    if qt_data_handler:
+        minf_children = _box(b'hdlr', b'\x00' * 4 + b'dhlr' + b'alis' + b'\x00' * 12) + minf_children
+    return _box(b'moov', _box(b'trak', _box(b'mdia', hdlr + _box(b'minf', minf_children))))
+
+
+def isobmff_bytes(brand=b'mp42', codec=b'avc1', moov_first=True, qt_data_handler=False):
+    """MP4/MOV mínimo: ftyp + mdat + moov (en el orden indicado)."""
+    ftyp = _box(b'ftyp', brand + b'\x00\x00\x00\x00' + brand)
+    moov = _video_moov(codec, qt_data_handler)
+    mdat = _box(b'mdat', b'\x00' * 32)
+    return ftyp + (moov + mdat if moov_first else mdat + moov)
+
+
+MP4_BYTES = isobmff_bytes()
+MOV_BYTES = isobmff_bytes(brand=b'qt  ', moov_first=False, qt_data_handler=True)
+HEVC_MOV_BYTES = isobmff_bytes(brand=b'qt  ', codec=b'hvc1', moov_first=False, qt_data_handler=True)
 WEBM_BYTES = b'\x1a\x45\xdf\xa3\x01\x00\x00\x00\x00\x00\x00\x1fB\x82\x84webm' + b'\x00' * 32
 HTML_BYTES = b'<html><script>alert(1)</script></html>' + b' ' * 64
 
@@ -101,6 +125,57 @@ class TestMagicByteSniffing(SimpleTestCase):
             validate_media_content(_upload('x.jpg', _png_bytes()))
         with self.assertRaises(ValidationError):
             validate_media_content(_upload('x.png', MP4_BYTES))
+
+
+class TestVideoCodecValidation(SimpleTestCase):
+
+    def test_h264_mp4_and_mov_accepted(self):
+        from products.validators import validate_video_codec
+        for name, content in [('a.mp4', MP4_BYTES), ('a.mov', MOV_BYTES), ('a.mov', MP4_BYTES)]:
+            f = _upload(name, content)
+            validate_video_codec(f)
+            self.assertEqual(f.read(4), content[:4])  # rebobinado
+
+    def test_hevc_rejected_with_hint(self):
+        from products.validators import validate_video_codec
+        for codec in (b'hvc1', b'hev1', b'dvh1'):
+            for name, content in [
+                ('a.mov', isobmff_bytes(brand=b'qt  ', codec=codec, moov_first=False, qt_data_handler=True)),
+                ('a.mp4', isobmff_bytes(codec=codec)),
+            ]:
+                with self.subTest(codec=codec, name=name), self.assertRaises(ValidationError) as ctx:
+                    validate_video_codec(_upload(name, content))
+                self.assertIn('HEVC', str(ctx.exception))
+                self.assertIn('H.264', str(ctx.exception))
+
+    def test_other_codec_rejected(self):
+        from products.validators import validate_video_codec
+        with self.assertRaises(ValidationError) as ctx:
+            validate_video_codec(_upload('a.mov', isobmff_bytes(brand=b'qt  ', codec=b'apcn')))  # ProRes
+        self.assertIn('H.264', str(ctx.exception))
+
+    def test_unreadable_or_videoless_file_rejected(self):
+        from products.validators import validate_video_codec
+        no_moov = b'\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00mp42' + b'\x00' * 32
+        with self.assertRaises(ValidationError):
+            validate_video_codec(_upload('a.mp4', no_moov))
+        audio_only = isobmff_bytes().replace(b'vide', b'soun')
+        with self.assertRaises(ValidationError):
+            validate_video_codec(_upload('a.mp4', audio_only))
+
+    def test_webm_and_images_not_inspected(self):
+        from products.validators import validate_video_codec
+        validate_video_codec(_upload('a.webm', WEBM_BYTES))
+        validate_video_codec(_upload('a.png', _png_bytes()))
+        validate_video_codec(_upload('x.mp4', HTML_BYTES))  # lo rechaza validate_media_content
+
+    def test_detects_codec_after_large_mdat_with_64bit_size(self):
+        from utils.video_codec import detect_video_codecs
+        ftyp = _box(b'ftyp', b'qt  \x00\x00\x00\x00qt  ')
+        mdat_payload = b'\x00' * 64
+        mdat = (1).to_bytes(4, 'big') + b'mdat' + (16 + len(mdat_payload)).to_bytes(8, 'big') + mdat_payload
+        data = ftyp + mdat + _video_moov(b'hvc1', qt_data_handler=True)
+        self.assertEqual(detect_video_codecs(io.BytesIO(data)), ['hvc1'])
 
 
 class TestMediaUploadSecurityAPI(MediaRootMixin, MarkyAPITestCase):
