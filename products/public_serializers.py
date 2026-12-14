@@ -146,7 +146,12 @@ class PublicProductSerializer(ProductPriceMixin, serializers.Serializer):
             'destination': obj.cta_destination,
         }
         if obj.cta_type == ProductCtaType.WHATSAPP:
-            data['message'] = f'{label_text}: {obj.name}'
+            if obj.cta_label == ProductCtaLabel.ORDER_WHATSAPP:
+                data['message'] = f'Quiero hacer un pedido: {obj.name}'
+            elif obj.cta_label == ProductCtaLabel.MORE_INFO:
+                data['message'] = f'Quiero más información sobre: {obj.name}'
+            else:
+                data['message'] = f'{label_text}: {obj.name}'
         return data
 
     def _get_promotion_bundle(self, obj):

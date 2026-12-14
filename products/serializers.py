@@ -15,7 +15,8 @@ from .models import (
 )
 from utils.uploads import file_extension, force_content_type, EXTENSION_TYPES
 from .validators import (
-    validate_media_extension, validate_media_size, validate_media_content, validate_glb_file, validate_usdz_file,
+    validate_media_extension, validate_media_size, validate_media_content, validate_video_codec,
+    validate_glb_file, validate_usdz_file,
     validate_image_extension_only, validate_image_content,
 )
 from .promotions import (
@@ -209,7 +210,7 @@ class ProductMediaInputSerializer(serializers.ModelSerializer):
     file = serializers.FileField(
         required=False,
         allow_null=True,
-        validators=[validate_media_extension, validate_media_size, validate_media_content],
+        validators=[validate_media_extension, validate_media_size, validate_media_content, validate_video_codec],
     )
     _delete = serializers.BooleanField(required=False, default=False)
 

@@ -1,7 +1,7 @@
 import re
 from collections import defaultdict
 from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -41,13 +41,16 @@ CATALOG_VISIT_WINDOW = timedelta(hours=4)
 
 
 def normalize_source(value):
-    """Origen de una visita: `qr` solo si viene explícito; todo lo demás es Link.
+    """Origen de una visita: `qr` y `ar_qr` solo si vienen explícitos; lo demás es Link.
 
     Navegación directa, favoritos, valores vacíos, desconocidos o de clientes viejos
-    (`direct`/`other`) cuentan como `public_link`, así Link + QR siempre suma el total.
+    (`direct`/`other`) cuentan como `public_link`, así Link + QR siempre suma el total
+    de visitas (`ar_qr` queda fuera de ambos y del total).
     """
-    if isinstance(value, str) and value.strip().lower() == AnalyticsEvent.Source.QR:
-        return AnalyticsEvent.Source.QR
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in (AnalyticsEvent.Source.QR, AnalyticsEvent.Source.AR_QR):
+            return AnalyticsEvent.Source(cleaned)
     return AnalyticsEvent.Source.PUBLIC_LINK
 
 
@@ -87,8 +90,9 @@ def ingest_events(business, validated_events):
     savepoint: una violación de PK (event_id repetido) o de un UniqueConstraint
     (vista de producto ya registrada en la sesión) cuenta como duplicado y no rompe la
     transacción ni el resto del batch. Una `catalog_visit` dentro de la ventana de 4 h
-    del mismo visitante y negocio también es duplicado (ver `_claim_visit`). Producto
-    inexistente, de otro negocio o inactivo cuenta como rechazado.
+    del mismo visitante y negocio también es duplicado (ver `_claim_visit`); las de
+    origen `ar_qr` no cuentan como visita, así que no abren ni consultan la ventana.
+    Producto inexistente, de otro negocio o inactivo cuenta como rechazado.
     """
     product_ids = {e['product_id'] for e in validated_events if e.get('product_id')}
     products = {}
@@ -108,10 +112,13 @@ def ingest_events(business, validated_events):
                 rejected += 1
                 continue
             metadata['product_name'] = products[product_id]
+        source = normalize_source(data.get('source', ''))
         try:
             with transaction.atomic():
-                if data['type'] == EventType.CATALOG_VISIT and not _claim_visit(
-                    business, data['visitor_id'], timezone.now(),
+                if (
+                    data['type'] == EventType.CATALOG_VISIT
+                    and source != AnalyticsEvent.Source.AR_QR
+                    and not _claim_visit(business, data['visitor_id'], timezone.now())
                 ):
                     duplicates += 1
                     continue
@@ -122,7 +129,7 @@ def ingest_events(business, validated_events):
                     visitor_id=data['visitor_id'],
                     session_id=data['session_id'],
                     event_type=data['type'],
-                    source=normalize_source(data.get('source', '')),
+                    source=source,
                     action_type=data.get('action_type', ''),
                     engaged_ms=data.get('engaged_ms', 0),
                     client_occurred_at=data.get('occurred_at'),
@@ -147,8 +154,30 @@ TOP_PRODUCTS_LIMIT = 3
 DELETED_PRODUCT_NAME = 'Producto eliminado'
 
 
-def _business_tz():
-    return ZoneInfo(settings.TIME_ZONE)
+# Zona horaria por país (ISO alpha-2) cuando la ciudad no trae una válida.
+COUNTRY_TIME_ZONES = {
+    'VE': 'America/Caracas',
+    'PY': 'America/Asuncion',
+}
+
+
+def _zone_or_none(name):
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def _business_tz(business):
+    """Zona horaria del negocio: la de su ciudad, la de su país o la por defecto."""
+    city = business.city
+    if city is not None:
+        tz = _zone_or_none(city.timezone) or _zone_or_none(COUNTRY_TIME_ZONES.get(city.country.code2))
+        if tz is not None:
+            return tz
+    return ZoneInfo(settings.DEFAULT_BUSINESS_TIME_ZONE)
 
 
 def _iso_utc(value):
@@ -158,12 +187,13 @@ def _iso_utc(value):
 
 
 def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
-    """Métricas del widget "Pulse" de un negocio. Días en America/Asuncion.
+    """Métricas del widget "Pulse" de un negocio. Días en la zona horaria del negocio.
 
     Visitas/orígenes/acciones/top productos cubren la ventana de `days` días locales
-    (hoy incluido); `today` cubre solo el día local actual.
+    (hoy incluido); `today` cubre solo el día local actual. Las `catalog_visit` de
+    origen `ar_qr` no cuentan como visita; vistas y clics de producto sí.
     """
-    tz = _business_tz()
+    tz = _business_tz(business)
     now = now or timezone.now()
     today = now.astimezone(tz).date()
     first_day = today - timedelta(days=days - 1)
@@ -172,7 +202,9 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
 
     events = AnalyticsEvent.objects.filter(business=business)
     window = events.filter(received_at__gte=window_start, received_at__lte=now)
-    visits = window.filter(event_type=EventType.CATALOG_VISIT)
+    counted_visits = events.filter(event_type=EventType.CATALOG_VISIT).exclude(
+        source=AnalyticsEvent.Source.AR_QR)
+    visits = counted_visits.filter(received_at__gte=window_start, received_at__lte=now)
 
     # Historial: visitas por fecha local, con ceros para los días sin actividad.
     per_day = {
@@ -188,10 +220,9 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
     today_stats = visits.filter(received_at__gte=today_start).aggregate(
         visits=Count('id'), unique_visitors=Count('visitor_id', distinct=True),
     )
-    last_visit_at = events.filter(event_type=EventType.CATALOG_VISIT).aggregate(
-        last=Max('received_at'))['last']
+    last_visit_at = counted_visits.aggregate(last=Max('received_at'))['last']
 
-    sources = {key: 0 for key in AnalyticsEvent.Source.values}
+    sources = {AnalyticsEvent.Source.PUBLIC_LINK.value: 0, AnalyticsEvent.Source.QR.value: 0}
     for row in visits.values('source').annotate(n=Count('id')).order_by():
         # Filas viejas (direct/other/vacío) se cuentan como Link: Link + QR = total.
         sources[normalize_source(row['source'])] += row['n']
@@ -203,7 +234,7 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
 
     return {
         'generated_at': _iso_utc(now),
-        'timezone': settings.TIME_ZONE,
+        'timezone': tz.key,
         'days': days,
         'period': {'start': first_day.isoformat(), 'end': today.isoformat()},
         'today': {
@@ -237,19 +268,25 @@ def _top_products(window, product_sort='views'):
     """
     name_expr = KeyTextTransform('product_name', 'metadata')
     product_events = window.filter(
-        event_type__in=[EventType.PRODUCT_VIEW, EventType.PRODUCT_ENGAGEMENT]
+        Q(event_type__in=[EventType.PRODUCT_VIEW, EventType.PRODUCT_ENGAGEMENT])
+        | Q(event_type=EventType.ACTION_CLICK, action_type=AnalyticsEvent.ActionType.CTA)
     ).annotate(meta_name=name_expr)
 
-    stats = defaultdict(lambda: {'views': 0, 'ms': 0, 'meta_name': None})
+    stats = defaultdict(lambda: {'views': 0, 'ms': 0, 'cta_clicks': 0, 'meta_name': None})
     rows = product_events.values('product_id', 'meta_name').annotate(
         views=Count('id', filter=Q(event_type=EventType.PRODUCT_VIEW)),
         ms=Sum('engaged_ms', filter=Q(event_type=EventType.PRODUCT_ENGAGEMENT)),
+        cta_clicks=Count(
+            'id',
+            filter=Q(event_type=EventType.ACTION_CLICK, action_type=AnalyticsEvent.ActionType.CTA),
+        ),
     ).order_by()
     for row in rows:
         key = row['product_id'] if row['product_id'] is not None else ('deleted', row['meta_name'])
         entry = stats[key]
         entry['views'] += row['views']
         entry['ms'] += row['ms'] or 0
+        entry['cta_clicks'] += row['cta_clicks']
         entry['meta_name'] = entry['meta_name'] or row['meta_name']
 
     ranked = [(key, entry) for key, entry in stats.items() if entry['views'] > 0]
@@ -282,6 +319,7 @@ def _top_products(window, product_sort='views'):
             'name': name,
             'image': images.get(product_id) if product_id is not None else None,
             'views': views,
+            'cta_clicks': entry['cta_clicks'],
             # Redondeo half-up en enteros: ms totales / vistas válidas, en segundos.
             'average_engaged_seconds': (2 * entry['ms'] + 1000 * views) // (2000 * views),
         })

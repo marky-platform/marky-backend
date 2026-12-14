@@ -8,11 +8,12 @@ from analytics.models import AnalyticsEvent
 from products.models import Product, ProductCategory
 from utils.tests_base import MarkyAPITestCase
 
-ASU = ZoneInfo('America/Asuncion')
+# Los negocios de los tests no tienen ciudad: usan la zona por defecto (UTC-4).
+CCS = ZoneInfo('America/Caracas')
 
 
 def local(year, month, day, hour=12, minute=0):
-    return datetime(year, month, day, hour, minute, tzinfo=ASU)
+    return datetime(year, month, day, hour, minute, tzinfo=CCS)
 
 
 class AnalyticsTestCase(MarkyAPITestCase):

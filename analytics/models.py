@@ -22,12 +22,16 @@ class AnalyticsEvent(models.Model):
     class Source(models.TextChoices):
         PUBLIC_LINK = "public_link", "Public link"
         QR = "qr", "QR"
+        # QR "Ver en tu celular" del visor AR: es pasar el producto al teléfono, no una
+        # visita nueva. Se guarda el evento, pero Pulse no lo cuenta como visita.
+        AR_QR = "ar_qr", "AR QR"
 
     class ActionType(models.TextChoices):
         LOCATION = "location", "Location"
         WHATSAPP = "whatsapp", "WhatsApp"
         INSTAGRAM = "instagram", "Instagram"
         OTHER = "other", "Other"
+        CTA = "cta", "CTA"
 
     # Tope de ms activos por evento de engagement (chunks de ~15 s desde el cliente).
     MAX_ENGAGED_MS = 30_000
@@ -79,7 +83,7 @@ class AnalyticsEvent(models.Model):
                 name='ae_valid_event_type',
             ),
             models.CheckConstraint(
-                condition=Q(event_type='action_click', action_type__in=['location', 'whatsapp', 'instagram', 'other'])
+                condition=Q(event_type='action_click', action_type__in=['location', 'whatsapp', 'instagram', 'other', 'cta'])
                 | (~Q(event_type='action_click') & Q(action_type='')),
                 name='ae_action_type_only_for_clicks',
             ),

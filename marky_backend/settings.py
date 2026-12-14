@@ -205,6 +205,8 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'es'
 TIME_ZONE = 'America/Asuncion'
+# Pulso: zona de un negocio sin ciudad (ni país) que permita deducirla.
+DEFAULT_BUSINESS_TIME_ZONE = 'America/Caracas'
 USE_I18N = True
 USE_L10N = True
 USE_TZ = True

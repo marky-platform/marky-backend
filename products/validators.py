@@ -3,7 +3,8 @@ import os
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 
-from utils.uploads import content_matches_extension
+from utils.uploads import content_matches_extension, file_extension, read_header, sniff_family
+from utils.video_codec import detect_video_codecs
 
 IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp']
 VIDEO_EXTENSIONS = ['.mp4', '.mov', '.webm']
@@ -46,6 +47,40 @@ def validate_media_content(value):
     """
     if not content_matches_extension(value, IMAGE_EXTENSIONS + VIDEO_EXTENSIONS):
         raise ValidationError(_("El contenido del archivo no coincide con su extensión."))
+
+
+# Códecs de video dentro de MP4/MOV que reproducen todos los navegadores (H.264).
+BROWSER_SAFE_VIDEO_CODECS = {'avc1', 'avc3'}
+HEVC_CODECS = {'hvc1', 'hev1', 'dvh1', 'dvhe'}
+
+COMPATIBLE_VIDEO_HINT = (
+    "Sube el video en MP4 con códec H.264. En iPhone: Ajustes > Cámara > Formatos > "
+    "«Más compatible», o expórtalo con un conversor antes de subirlo."
+)
+
+
+def validate_video_codec(value):
+    """
+    Rechaza MP4/MOV cuyo video no sea H.264 (p. ej. HEVC/H.265 del iPhone),
+    que muchos navegadores no pueden reproducir. WebM no se inspecciona.
+    Los archivos que no son MP4/MOV reales los rechaza `validate_media_content`.
+    """
+    if file_extension(value) not in ('.mp4', '.mov') or sniff_family(read_header(value)) != 'isobmff':
+        return
+    codecs = detect_video_codecs(value)
+    if codecs is None:
+        raise ValidationError(_("No se pudo leer el video. " + COMPATIBLE_VIDEO_HINT))
+    if not codecs:
+        raise ValidationError(_("El archivo no contiene una pista de video."))
+    if any(codec in HEVC_CODECS for codec in codecs):
+        raise ValidationError(_(
+            "El video está en formato HEVC (H.265), que muchos navegadores no pueden reproducir. "
+            + COMPATIBLE_VIDEO_HINT
+        ))
+    if not set(codecs) <= BROWSER_SAFE_VIDEO_CODECS:
+        raise ValidationError(_(
+            "El formato del video no es compatible con todos los navegadores. " + COMPATIBLE_VIDEO_HINT
+        ))
 
 
 def validate_image_content(value):

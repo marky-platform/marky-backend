@@ -2784,28 +2784,184 @@ class TestProductSlugs(MarkyAPITestCase):
         self.assertEqual(first.slug, 'b' * 255)
         self.assertEqual(second.slug, 'b' * 253 + '-2')
 
-    def test_slug_is_stable_on_rename(self):
-        category = self._category('Pizzas')
-        product = self._product('Muzzarella', category)
-        product.name = 'Napolitana'
-        product.save()
-        category.name = 'Pizzas a la piedra'
-        category.save()
-        product.refresh_from_db()
-        category.refresh_from_db()
-        self.assertEqual(product.slug, 'muzzarella')
-        self.assertEqual(category.slug, 'pizzas')
+    def _rename(self, obj, name, **save_kwargs):
+        obj.name = name
+        obj.save(**save_kwargs)
 
-    def test_slug_is_stable_on_rename_through_the_admin_api(self):
+    def _stored_slug(self, obj):
+        return type(obj).objects.values_list('slug', flat=True).get(pk=obj.pk)
+
+    def _public_status(self, category_slug, product_slug):
+        return self.client.get(
+            f'/api/v1/public/business/{self.profile.business_id}/categories/{category_slug}/'
+            f'products/{product_slug}/'
+        ).status_code
+
+    def test_rename_reassigns_slug_and_old_public_url_404s(self):
+        category = self._category('Menú Clásico')
+        product = self._product('Muzzarella', category)
+        self.assertEqual(self._public_status('menu-clasico', 'muzzarella'), 200)
+
+        self._rename(category, 'Menú Navideño')
+        self.assertEqual(self._stored_slug(category), 'menu-navideno')
+        self.assertEqual(self._stored_slug(product), 'muzzarella')
+        self.assertEqual(self._public_status('menu-clasico', 'muzzarella'), 404)
+        self.assertEqual(self._public_status('menu-navideno', 'muzzarella'), 200)
+
+        self._rename(product, 'Napolitana')
+        self.assertEqual(self._stored_slug(product), 'napolitana')
+        self.assertEqual(self._public_status('menu-navideno', 'muzzarella'), 404)
+        self.assertEqual(self._public_status('menu-navideno', 'napolitana'), 200)
+
+    def test_rename_through_the_api_reassigns_slugs(self):
         category = self._category('Pizzas')
         product = self._product('Muzzarella', category)
-        response = self.auth_client(self.user).patch(
-            f'/api/v1/products/products/{product.id}/', {'name': 'Napolitana'},
+        client = self.auth_client(self.user)
+
+        response = client.patch(
+            f'/api/v1/products/product-categories/{category.id}/', {'name': 'Pizzas a la piedra'},
         )
         self.assertEqual(response.status_code, 200, response.data)
-        product.refresh_from_db()
-        self.assertEqual(product.name, 'Napolitana')
-        self.assertEqual(product.slug, 'muzzarella')
+        self.assertEqual(response.data['slug'], 'pizzas-a-la-piedra')
+
+        url = f'/api/v1/products/products/{product.id}/'
+        response = client.patch(url, {'name': 'Napolitana'})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._stored_slug(product), 'napolitana')
+        self.assertEqual(client.get(url).data['slug'], 'napolitana')
+
+        # A partial update that doesn't touch the name leaves the URL alone.
+        response = client.patch(url, {'price': '2.00'})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._stored_slug(product), 'napolitana')
+
+    def test_rename_onto_a_taken_or_reserved_slug_gets_a_suffix(self):
+        pizzas = self._category('Pizzas')
+        drinks = self._category('Bebidas')
+        self._rename(drinks, 'PIZZAS')
+        self.assertEqual(self._stored_slug(drinks), 'pizzas-2')
+        self._rename(drinks, 'Product')
+        self.assertEqual(self._stored_slug(drinks), 'product-2')
+
+        self._product('Muzzarella', pizzas)
+        other = self._product('Fugazzeta', pizzas)
+        self._rename(other, 'Muzzarella')
+        self.assertEqual(self._stored_slug(other), 'muzzarella-2')
+
+    def test_rename_to_a_name_without_slug_falls_back_to_the_id(self):
+        category = self._category('Pizzas')
+        product = self._product('Muzzarella', category)
+        self._rename(category, '🍕')
+        self._rename(product, '🧀')
+        self.assertEqual(self._stored_slug(category), f'c-{category.pk}')
+        self.assertEqual(self._stored_slug(product), f'p-{product.pk}')
+        self._rename(product, '🔥')
+        self.assertEqual(self._stored_slug(product), f'p-{product.pk}')
+
+    def test_same_slugified_name_keeps_a_suffixed_slug(self):
+        category = self._category('Pizzas')
+        first = self._product('Muzzarella', category)
+        second = self._product('Muzzarella', category)
+        # Free the unsuffixed slug: the second row must not slide into it.
+        first.delete()
+        second = Product.objects.get(pk=second.pk)
+        for name in ('Muzzarella', 'MUZZARÉLLA', '  muzzarella!  '):
+            with self.subTest(name=name):
+                self._rename(second, name)
+                self.assertEqual(self._stored_slug(second), 'muzzarella-2')
+        client = self.auth_client(self.user)
+        response = client.patch(f'/api/v1/products/products/{second.pk}/', {'name': 'muzzarella'})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._stored_slug(second), 'muzzarella-2')
+
+    def test_renaming_the_same_instance_repeatedly(self):
+        category = self._category('Uno')
+        self._rename(category, 'Dos')
+        self.assertEqual(self._stored_slug(category), 'dos')
+        self._rename(category, 'Uno')
+        self.assertEqual(self._stored_slug(category), 'uno')
+        category.save()
+        self.assertEqual(self._stored_slug(category), 'uno')
+
+    def test_rename_with_update_fields(self):
+        category = self._category('Pizzas')
+        category.name = 'Empanadas'
+        # The name is not being written, so neither is a slug derived from it.
+        category.order = 5
+        category.save(update_fields=['order'])
+        self.assertEqual(self._stored_slug(category), 'pizzas')
+        category.save(update_fields=['name'])
+        self.assertEqual(self._stored_slug(category), 'empanadas')
+        self.assertEqual(category.slug, 'empanadas')
+
+    def test_rename_of_instances_loaded_with_deferred_fields(self):
+        category = self._category('Pizzas')
+        product = self._product('Muzzarella', category)
+
+        loaded = Product.objects.only('id', 'name').get(pk=product.pk)
+        self._rename(loaded, 'Napolitana')
+        self.assertEqual(self._stored_slug(product), 'napolitana')
+
+        # `name` deferred at load: assigned blind, then lazily loaded.
+        loaded = Product.objects.defer('name').get(pk=product.pk)
+        self._rename(loaded, 'Fugazzeta')
+        self.assertEqual(self._stored_slug(product), 'fugazzeta')
+
+        loaded = Product.objects.defer('name').get(pk=product.pk)
+        self.assertEqual(loaded.name, 'Fugazzeta')
+        self._rename(loaded, 'Calzone')
+        self.assertEqual(self._stored_slug(product), 'calzone')
+
+        loaded = Product.objects.only('id', 'order').get(pk=product.pk)
+        loaded.order = 3
+        loaded.save()
+        self.assertEqual(self._stored_slug(product), 'calzone')
+
+    def test_refresh_from_db_forgets_the_previously_loaded_name(self):
+        category = self._category('Pizzas')
+        self._product('Muzzarella', category)
+        product = self._product('Fugazzeta', category)
+        stale = Product.objects.get(pk=product.pk)
+        self._rename(product, 'Muzzarella')  # -> muzzarella-2
+        Product.objects.filter(category=category, slug='muzzarella').delete()
+
+        stale.refresh_from_db()
+        stale.save()
+        self.assertEqual(self._stored_slug(product), 'muzzarella-2')
+
+    def test_rename_and_category_move_together_use_the_new_name(self):
+        pizzas = self._category('Pizzas')
+        promos = self._category('Promos')
+        self._product('Napolitana', pizzas)
+        product = self._product('Muzzarella', promos)
+        product.category = pizzas
+        self._rename(product, 'Napolitana')
+        self.assertEqual(self._stored_slug(product), 'napolitana-2')
+
+    def test_rename_collision_with_a_concurrent_write_is_retried(self):
+        category = self._category('Pizzas')
+        self._product('Muzzarella', category)
+        product = self._product('Fugazzeta', category)
+        real_allocate = slugs_module.allocate_unique_slug
+        calls = []
+
+        def stale_then_real(base, exists_qs, reserved=frozenset()):
+            calls.append(base)
+            return base if len(calls) == 1 else real_allocate(base, exists_qs, reserved)
+
+        with mock.patch.object(slugs_module, 'allocate_unique_slug', side_effect=stale_then_real):
+            self._rename(product, 'Muzzarella')
+
+        self.assertEqual(self._stored_slug(product), 'muzzarella-2')
+
+    def test_failed_rename_leaves_the_instance_slug_unchanged(self):
+        category = self._category('Pizzas')
+        self._product('Primero', category, stopper='FAVORITE')
+        product = self._product('Segundo', category)
+        product.stopper = 'FAVORITE'
+        with self.assertRaises(IntegrityError):
+            self._rename(product, 'Tercero')
+        self.assertEqual(product.slug, 'segundo')
 
     def test_api_create_allocates_slugs(self):
         client = self.auth_client(self.user)

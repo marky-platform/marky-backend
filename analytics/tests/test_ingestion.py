@@ -82,6 +82,23 @@ class IngestionTests(AnalyticsTestCase):
         self.post_events('biz-a', [self.ev('product_open', product_id=self.prod_a.pk)])
         self.assertEqual(AnalyticsEvent.objects.get().metadata, {'product_name': 'Pizza'})
 
+    def test_cta_click_requires_and_stores_its_product(self):
+        missing = self.ev('action_click', action_type='cta')
+        valid = self.ev(
+            'action_click', action_type='cta', product_id=self.prod_a.pk,
+        )
+
+        response = self.post_events('biz-a', [missing, valid])
+
+        self.assertEqual(
+            response.json(),
+            {'accepted': 1, 'duplicates': 0, 'rejected': 1},
+        )
+        stored = AnalyticsEvent.objects.get()
+        self.assertEqual(stored.product, self.prod_a)
+        self.assertEqual(stored.action_type, 'cta')
+        self.assertEqual(stored.metadata, {'product_name': 'Pizza'})
+
     def test_repeated_event_id_is_duplicate(self):
         event = self.ev('product_open', product_id=self.prod_a.pk)
         self.post_events('biz-a', [event])
@@ -188,6 +205,12 @@ class IngestionTests(AnalyticsTestCase):
         self.post_events('biz-a', [self.ev('catalog_visit', product_id=self.prod_b.pk)])
         self.assertIsNone(AnalyticsEvent.objects.get().product_id)
 
+    def test_product_id_ignored_on_non_cta_action(self):
+        self.post_events('biz-a', [self.ev(
+            'action_click', action_type='whatsapp', product_id=self.prod_a.pk,
+        )])
+        self.assertIsNone(AnalyticsEvent.objects.get().product_id)
+
     def test_known_bot_user_agent_not_stored(self):
         response = self.post_events('biz-a', [self.ev()], HTTP_USER_AGENT='Googlebot/2.1 (+http://www.google.com/bot.html)')
         self.assertEqual(response.status_code, 202)
@@ -278,6 +301,9 @@ class ConstraintTests(AnalyticsTestCase):
             self._create(event_type='product_engagement', product=self.prod_a, engaged_ms=30_001)
         with self.assertRaises(IntegrityError):
             self._create(event_type='bogus')
+        self._create(
+            event_type='action_click', action_type='cta', product=self.prod_a,
+        )
 
     def test_db_unique_view(self):
         session = uuid.uuid4()
@@ -327,6 +353,19 @@ class SourceNormalizationTests(AnalyticsTestCase):
 
     def test_qr_is_kept(self):
         self.assertEqual(self._source_stored(source='qr'), 'qr')
+
+    def test_ar_qr_is_kept(self):
+        self.assertEqual(self._source_stored(source='ar_qr'), 'ar_qr')
+
+    def test_ar_qr_visit_does_not_claim_the_visit_window(self):
+        # Un escaneo del QR de AR no se cuenta, así que tampoco puede tapar la visita real siguiente.
+        visitor = str(uuid.uuid4())
+        for source in ('ar_qr', 'qr'):
+            response = self.post_events('biz-a', [self.ev(
+                'catalog_visit', visitor_id=visitor, source=source)])
+            self.assertEqual(response.json()['accepted'], 1, source)
+        self.assertEqual(
+            sorted(AnalyticsEvent.objects.values_list('source', flat=True)), ['ar_qr', 'qr'])
 
     def test_public_link_is_kept(self):
         self.assertEqual(self._source_stored(source='public_link'), 'public_link')
