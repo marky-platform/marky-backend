@@ -68,6 +68,21 @@ class ProductCtaTests(MarkyAPITestCase):
             'message': 'Me interesa: Panettone',
         })
 
+    def test_order_whatsapp_uses_a_natural_prefilled_message(self):
+        response = self._create(
+            cta_enabled=True,
+            cta_type=ProductCtaType.WHATSAPP,
+            cta_label=ProductCtaLabel.ORDER_WHATSAPP,
+            cta_destination='595981111111',
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        product = Product.objects.get(name='Panettone')
+        self.assertEqual(
+            self._public_detail(product).data['cta']['message'],
+            'Quiero hacer un pedido: Panettone',
+        )
+
     def test_rejects_unconfigured_whatsapp_and_label_from_other_cta_type(self):
         foreign = self._create(
             cta_enabled=True,

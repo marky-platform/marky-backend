@@ -237,19 +237,25 @@ def _top_products(window, product_sort='views'):
     """
     name_expr = KeyTextTransform('product_name', 'metadata')
     product_events = window.filter(
-        event_type__in=[EventType.PRODUCT_VIEW, EventType.PRODUCT_ENGAGEMENT]
+        Q(event_type__in=[EventType.PRODUCT_VIEW, EventType.PRODUCT_ENGAGEMENT])
+        | Q(event_type=EventType.ACTION_CLICK, action_type=AnalyticsEvent.ActionType.CTA)
     ).annotate(meta_name=name_expr)
 
-    stats = defaultdict(lambda: {'views': 0, 'ms': 0, 'meta_name': None})
+    stats = defaultdict(lambda: {'views': 0, 'ms': 0, 'cta_clicks': 0, 'meta_name': None})
     rows = product_events.values('product_id', 'meta_name').annotate(
         views=Count('id', filter=Q(event_type=EventType.PRODUCT_VIEW)),
         ms=Sum('engaged_ms', filter=Q(event_type=EventType.PRODUCT_ENGAGEMENT)),
+        cta_clicks=Count(
+            'id',
+            filter=Q(event_type=EventType.ACTION_CLICK, action_type=AnalyticsEvent.ActionType.CTA),
+        ),
     ).order_by()
     for row in rows:
         key = row['product_id'] if row['product_id'] is not None else ('deleted', row['meta_name'])
         entry = stats[key]
         entry['views'] += row['views']
         entry['ms'] += row['ms'] or 0
+        entry['cta_clicks'] += row['cta_clicks']
         entry['meta_name'] = entry['meta_name'] or row['meta_name']
 
     ranked = [(key, entry) for key, entry in stats.items() if entry['views'] > 0]
@@ -282,6 +288,7 @@ def _top_products(window, product_sort='views'):
             'name': name,
             'image': images.get(product_id) if product_id is not None else None,
             'views': views,
+            'cta_clicks': entry['cta_clicks'],
             # Redondeo half-up en enteros: ms totales / vistas válidas, en segundos.
             'average_engaged_seconds': (2 * entry['ms'] + 1000 * views) // (2000 * views),
         })

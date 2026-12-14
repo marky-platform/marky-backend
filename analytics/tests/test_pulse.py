@@ -63,7 +63,9 @@ class PulseTests(AnalyticsTestCase):
         self.assertEqual(len(data['history']), 7)
         self.assertTrue(all(h['visits'] == 0 for h in data['history']))
         self.assertEqual(data['sources'], {'public_link': 0, 'qr': 0})
-        self.assertEqual(data['actions'], {'location': 0, 'whatsapp': 0, 'instagram': 0, 'other': 0})
+        self.assertEqual(data['actions'], {
+            'location': 0, 'whatsapp': 0, 'instagram': 0, 'other': 0, 'cta': 0,
+        })
         self.assertEqual(data['top_products'], [])
         self.assertTrue(data['generated_at'].endswith('Z'))
 
@@ -142,12 +144,17 @@ class PulseTests(AnalyticsTestCase):
             self.make_event(self.biz_a, 'catalog_visit', at=at, source=source)
         for action in ['location', 'whatsapp', 'whatsapp', 'instagram', 'other']:
             self.make_event(self.biz_a, 'action_click', at=at, action_type=action)
+        self.make_event(
+            self.biz_a, 'action_click', at=at, action_type='cta', product=self.prod_a,
+        )
         self.make_event(self.biz_a, 'action_click', at=local(2026, 10, 1), action_type='location')  # fuera
         pulse = build_pulse(self.biz_a, now=now)
         # Filas viejas (direct/other/vacío) cuentan como Link: Link + QR = total de visitas.
         self.assertEqual(pulse['sources'], {'public_link': 5, 'qr': 1})
         self.assertEqual(sum(pulse['sources'].values()), sum(d['visits'] for d in pulse['history']))
-        self.assertEqual(pulse['actions'], {'location': 1, 'whatsapp': 2, 'instagram': 1, 'other': 1})
+        self.assertEqual(pulse['actions'], {
+            'location': 1, 'whatsapp': 2, 'instagram': 1, 'other': 1, 'cta': 1,
+        })
 
     def test_top_products_ranking_and_average(self):
         now = local(2026, 10, 23, 13)
@@ -160,15 +167,24 @@ class PulseTests(AnalyticsTestCase):
             self.make_event(self.biz_a, 'product_open', at=at, product=pizza)
         for ms in (10_000, 20_000, 27_000):
             self.make_event(self.biz_a, 'product_engagement', at=at, product=pizza, engaged_ms=ms)
+        for _ in range(2):
+            self.make_event(
+                self.biz_a, 'action_click', at=at, product=pizza, action_type='cta',
+            )
         # Sushi: 1 vista, 12 opens (más opens no suben el ranking), 2500ms -> 3s (half-up)
         self.make_event(self.biz_a, 'product_view', at=at, product=sushi)
         for _ in range(12):
             self.make_event(self.biz_a, 'product_open', at=at, product=sushi)
         self.make_event(self.biz_a, 'product_engagement', at=at, product=sushi, engaged_ms=2_500)
+        self.make_event(
+            self.biz_a, 'action_click', at=at, product=sushi, action_type='cta',
+        )
         top = build_pulse(self.biz_a, now=now)['top_products']
         self.assertEqual(top, [
-            {'product_id': pizza.pk, 'name': 'Pizza', 'image': None, 'views': 3, 'average_engaged_seconds': 19},
-            {'product_id': sushi.pk, 'name': 'Sushi', 'image': None, 'views': 1, 'average_engaged_seconds': 3},
+            {'product_id': pizza.pk, 'name': 'Pizza', 'image': None, 'views': 3, 'cta_clicks': 2,
+             'average_engaged_seconds': 19},
+            {'product_id': sushi.pk, 'name': 'Sushi', 'image': None, 'views': 1, 'cta_clicks': 1,
+             'average_engaged_seconds': 3},
         ])
         by_time = build_pulse(self.biz_a, now=now, product_sort='time')['top_products']
         self.assertEqual([p['name'] for p in by_time], ['Pizza', 'Sushi'])
@@ -208,7 +224,10 @@ class PulseTests(AnalyticsTestCase):
         self.make_event(self.biz_a, 'product_engagement', at=at, product=self.prod_a, engaged_ms=4000)
         self.prod_a.delete()
         top = build_pulse(self.biz_a, now=now)['top_products']
-        self.assertEqual(top, [{'product_id': None, 'name': 'Pizza', 'image': None, 'views': 1, 'average_engaged_seconds': 4}])
+        self.assertEqual(top, [{
+            'product_id': None, 'name': 'Pizza', 'image': None, 'views': 1,
+            'cta_clicks': 0, 'average_engaged_seconds': 4,
+        }])
 
     def test_deleted_product_without_metadata_name(self):
         now = local(2026, 10, 23, 13)
