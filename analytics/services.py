@@ -41,13 +41,16 @@ CATALOG_VISIT_WINDOW = timedelta(hours=4)
 
 
 def normalize_source(value):
-    """Origen de una visita: `qr` solo si viene explícito; todo lo demás es Link.
+    """Origen de una visita: `qr` y `ar_qr` solo si vienen explícitos; lo demás es Link.
 
     Navegación directa, favoritos, valores vacíos, desconocidos o de clientes viejos
-    (`direct`/`other`) cuentan como `public_link`, así Link + QR siempre suma el total.
+    (`direct`/`other`) cuentan como `public_link`, así Link + QR siempre suma el total
+    de visitas (`ar_qr` queda fuera de ambos y del total).
     """
-    if isinstance(value, str) and value.strip().lower() == AnalyticsEvent.Source.QR:
-        return AnalyticsEvent.Source.QR
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in (AnalyticsEvent.Source.QR, AnalyticsEvent.Source.AR_QR):
+            return AnalyticsEvent.Source(cleaned)
     return AnalyticsEvent.Source.PUBLIC_LINK
 
 
@@ -87,8 +90,9 @@ def ingest_events(business, validated_events):
     savepoint: una violación de PK (event_id repetido) o de un UniqueConstraint
     (vista de producto ya registrada en la sesión) cuenta como duplicado y no rompe la
     transacción ni el resto del batch. Una `catalog_visit` dentro de la ventana de 4 h
-    del mismo visitante y negocio también es duplicado (ver `_claim_visit`). Producto
-    inexistente, de otro negocio o inactivo cuenta como rechazado.
+    del mismo visitante y negocio también es duplicado (ver `_claim_visit`); las de
+    origen `ar_qr` no cuentan como visita, así que no abren ni consultan la ventana.
+    Producto inexistente, de otro negocio o inactivo cuenta como rechazado.
     """
     product_ids = {e['product_id'] for e in validated_events if e.get('product_id')}
     products = {}
@@ -108,10 +112,13 @@ def ingest_events(business, validated_events):
                 rejected += 1
                 continue
             metadata['product_name'] = products[product_id]
+        source = normalize_source(data.get('source', ''))
         try:
             with transaction.atomic():
-                if data['type'] == EventType.CATALOG_VISIT and not _claim_visit(
-                    business, data['visitor_id'], timezone.now(),
+                if (
+                    data['type'] == EventType.CATALOG_VISIT
+                    and source != AnalyticsEvent.Source.AR_QR
+                    and not _claim_visit(business, data['visitor_id'], timezone.now())
                 ):
                     duplicates += 1
                     continue
@@ -122,7 +129,7 @@ def ingest_events(business, validated_events):
                     visitor_id=data['visitor_id'],
                     session_id=data['session_id'],
                     event_type=data['type'],
-                    source=normalize_source(data.get('source', '')),
+                    source=source,
                     action_type=data.get('action_type', ''),
                     engaged_ms=data.get('engaged_ms', 0),
                     client_occurred_at=data.get('occurred_at'),
@@ -161,7 +168,8 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
     """Métricas del widget "Pulse" de un negocio. Días en America/Asuncion.
 
     Visitas/orígenes/acciones/top productos cubren la ventana de `days` días locales
-    (hoy incluido); `today` cubre solo el día local actual.
+    (hoy incluido); `today` cubre solo el día local actual. Las `catalog_visit` de
+    origen `ar_qr` no cuentan como visita; vistas y clics de producto sí.
     """
     tz = _business_tz()
     now = now or timezone.now()
@@ -172,7 +180,9 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
 
     events = AnalyticsEvent.objects.filter(business=business)
     window = events.filter(received_at__gte=window_start, received_at__lte=now)
-    visits = window.filter(event_type=EventType.CATALOG_VISIT)
+    counted_visits = events.filter(event_type=EventType.CATALOG_VISIT).exclude(
+        source=AnalyticsEvent.Source.AR_QR)
+    visits = counted_visits.filter(received_at__gte=window_start, received_at__lte=now)
 
     # Historial: visitas por fecha local, con ceros para los días sin actividad.
     per_day = {
@@ -188,10 +198,9 @@ def build_pulse(business, now=None, days=PULSE_DAYS, product_sort='views'):
     today_stats = visits.filter(received_at__gte=today_start).aggregate(
         visits=Count('id'), unique_visitors=Count('visitor_id', distinct=True),
     )
-    last_visit_at = events.filter(event_type=EventType.CATALOG_VISIT).aggregate(
-        last=Max('received_at'))['last']
+    last_visit_at = counted_visits.aggregate(last=Max('received_at'))['last']
 
-    sources = {key: 0 for key in AnalyticsEvent.Source.values}
+    sources = {AnalyticsEvent.Source.PUBLIC_LINK.value: 0, AnalyticsEvent.Source.QR.value: 0}
     for row in visits.values('source').annotate(n=Count('id')).order_by():
         # Filas viejas (direct/other/vacío) se cuentan como Link: Link + QR = total.
         sources[normalize_source(row['source'])] += row['n']

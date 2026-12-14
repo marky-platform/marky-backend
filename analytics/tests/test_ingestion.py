@@ -354,6 +354,19 @@ class SourceNormalizationTests(AnalyticsTestCase):
     def test_qr_is_kept(self):
         self.assertEqual(self._source_stored(source='qr'), 'qr')
 
+    def test_ar_qr_is_kept(self):
+        self.assertEqual(self._source_stored(source='ar_qr'), 'ar_qr')
+
+    def test_ar_qr_visit_does_not_claim_the_visit_window(self):
+        # Un escaneo del QR de AR no se cuenta, así que tampoco puede tapar la visita real siguiente.
+        visitor = str(uuid.uuid4())
+        for source in ('ar_qr', 'qr'):
+            response = self.post_events('biz-a', [self.ev(
+                'catalog_visit', visitor_id=visitor, source=source)])
+            self.assertEqual(response.json()['accepted'], 1, source)
+        self.assertEqual(
+            sorted(AnalyticsEvent.objects.values_list('source', flat=True)), ['ar_qr', 'qr'])
+
     def test_public_link_is_kept(self):
         self.assertEqual(self._source_stored(source='public_link'), 'public_link')
 

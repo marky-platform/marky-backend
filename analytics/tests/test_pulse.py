@@ -156,6 +156,26 @@ class PulseTests(AnalyticsTestCase):
             'location': 1, 'whatsapp': 2, 'instagram': 1, 'other': 1, 'cta': 1,
         })
 
+    def test_ar_qr_visits_are_left_out_of_visits_and_sources(self):
+        now = local(2026, 10, 23, 13)
+        self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 23, 9), source='public_link')
+        self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 23, 10), source='qr')
+        self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 23, 12), source='ar_qr')
+        self.make_event(self.biz_a, 'catalog_visit', at=local(2026, 10, 22, 12), source='ar_qr')
+        # La interacción con el producto desde AR sí se mide.
+        self.make_event(
+            self.biz_a, 'product_view', at=local(2026, 10, 23, 12), product=self.prod_a, source='ar_qr')
+        self.make_event(
+            self.biz_a, 'action_click', at=local(2026, 10, 23, 12), product=self.prod_a,
+            action_type='cta', source='ar_qr')
+        pulse = build_pulse(self.biz_a, now=now)
+        self.assertEqual(pulse['sources'], {'public_link': 1, 'qr': 1})
+        self.assertEqual(pulse['today'], {
+            'visits': 2, 'unique_visitors': 2, 'last_visit_at': '2026-10-23T13:00:00Z'})
+        self.assertEqual([h['visits'] for h in pulse['history']][-2:], [0, 2])
+        self.assertEqual(pulse['actions']['cta'], 1)
+        self.assertEqual(pulse['top_products'][0]['views'], 1)
+
     def test_top_products_ranking_and_average(self):
         now = local(2026, 10, 23, 13)
         at = local(2026, 10, 23, 10)

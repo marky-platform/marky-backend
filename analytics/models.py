@@ -22,6 +22,9 @@ class AnalyticsEvent(models.Model):
     class Source(models.TextChoices):
         PUBLIC_LINK = "public_link", "Public link"
         QR = "qr", "QR"
+        # QR "Ver en tu celular" del visor AR: es pasar el producto al teléfono, no una
+        # visita nueva. Se guarda el evento, pero Pulse no lo cuenta como visita.
+        AR_QR = "ar_qr", "AR QR"
 
     class ActionType(models.TextChoices):
         LOCATION = "location", "Location"
