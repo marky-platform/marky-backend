@@ -5,8 +5,12 @@ with the reserved `sin-categoria` segment standing in for products without a
 category.
 
 Policy:
-- Slugs are generated once (on first save) from the display name and are never
-  regenerated on rename, so shared links keep working.
+- Slugs are generated from the display name on first save and regenerated when
+  a rename changes the slugified name. No history is kept: the old URL 404s.
+  A rename that slugifies the same (case, accents, punctuation) keeps the
+  slug, collision suffix included.
+- Only `Model.save()` does this: `QuerySet.update()` / `bulk_update()` bypass
+  it, so they must not write `name`.
 - Category slugs are unique per business; product slugs are unique per
   (business, category), or per business among uncategorized products.
 - Collisions resolve deterministically: `base`, `base-2`, `base-3`, ...
@@ -72,7 +76,7 @@ def allocate_unique_slug(base, exists_qs, reserved=frozenset()):
 
 
 class SlugAllocationMixin:
-    """Model mixin: allocates `slug` on first save and keeps it unique in its scope.
+    """Model mixin: allocates `slug` from `name` and keeps it unique in its scope.
 
     Subclasses define SLUG_SCOPE_FIELDS (attnames whose values define the
     uniqueness scope), SLUG_FALLBACK_PREFIX, optional RESERVED_SLUGS, and
@@ -86,7 +90,42 @@ class SlugAllocationMixin:
     def from_db(cls, db, field_names, values):
         instance = super().from_db(db, field_names, values)
         instance._loaded_slug_scope = instance._current_slug_scope()
+        instance._remember_stored_name()
         return instance
+
+    def refresh_from_db(self, using=None, fields=None, **kwargs):
+        fields = None if fields is None else list(fields)
+        super().refresh_from_db(using=using, fields=fields, **kwargs)
+        if fields is None or 'name' in fields:
+            self._remember_stored_name()
+
+    def _remember_stored_name(self):
+        """Record `name` as the stored one; forget it if it isn't loaded (deferred)."""
+        if 'name' in self.__dict__:
+            self._stored_name = self.__dict__['name']
+        else:
+            self.__dict__.pop('_stored_name', None)
+
+    def _is_slug_rename(self, update_fields, using):
+        """True if this save writes a `name` that slugifies differently from the stored one."""
+        if self._state.adding or 'name' not in self.__dict__:
+            return False
+        if update_fields is not None and 'name' not in update_fields:
+            return False
+        if '_stored_name' in self.__dict__:
+            stored = self._stored_name
+        else:
+            # `name` was deferred and then assigned: ask the database.
+            stored = (
+                type(self)._base_manager.using(using)
+                .filter(pk=self.pk).values_list('name', flat=True).first()
+            )
+        return stored is not None and slugify_name(stored) != slugify_name(self.name)
+
+    def _after_slug_save(self, update_fields):
+        self._loaded_slug_scope = self._current_slug_scope()
+        if update_fields is None or 'name' in update_fields:
+            self._remember_stored_name()
 
     def _current_slug_scope(self):
         # Read straight from __dict__ so deferred fields never trigger a query;
@@ -110,19 +149,24 @@ class SlugAllocationMixin:
     def save(self, *args, **kwargs):
         loaded_scope = getattr(self, '_loaded_slug_scope', None)
         scope_unchanged = loaded_scope is not None and loaded_scope == self._current_slug_scope()
-        if self.slug and not self._state.adding and scope_unchanged:
-            # Fast path: a normal update (rename included) never touches the slug.
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            update_fields = kwargs['update_fields'] = list(update_fields)
+        using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        renamed = self._is_slug_rename(update_fields, using)
+        if self.slug and not self._state.adding and scope_unchanged and not renamed:
+            # Fast path: same name (as a slug) and same scope, the URL stays.
             super().save(*args, **kwargs)
-            self._loaded_slug_scope = self._current_slug_scope()
+            self._after_slug_save(update_fields)
             return
 
-        update_fields = kwargs.get('update_fields')
         if update_fields is not None and 'slug' not in update_fields:
-            kwargs['update_fields'] = list(update_fields) + ['slug']
+            kwargs['update_fields'] = update_fields + ['slug']
 
-        keep_existing = bool(self.slug)  # moved row / caller-supplied slug: keep it unless it collides
-        base = self.slug or slugify_name(self.name)
-        using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        previous_slug = self.slug
+        # Moved row / caller-supplied slug: keep it unless it collides.
+        keep_existing = bool(self.slug) and not renamed
+        base = self.slug if keep_existing else slugify_name(self.name)
 
         for attempt in range(1, MAX_ALLOCATION_ATTEMPTS + 1):
             was_adding = self._state.adding
@@ -160,9 +204,10 @@ class SlugAllocationMixin:
                 # Only retry when our slug lost a race; anything else (e.g. the
                 # stopper constraints) propagates to the caller unchanged.
                 if attempt == MAX_ALLOCATION_ATTEMPTS or not self._slug_taken(final or self.slug):
+                    self.slug = previous_slug  # nothing was written
                     raise
                 if needs_id_fallback:
                     self.slug = None
                 continue
-            self._loaded_slug_scope = self._current_slug_scope()
+            self._after_slug_save(update_fields)
             return
