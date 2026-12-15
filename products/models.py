@@ -167,6 +167,14 @@ class Product(models.Model):
         instance._loaded_public_code = instance.__dict__.get('public_code')
         return instance
 
+    def refresh_from_db(self, using=None, fields=None, **kwargs):
+        # Django lazy-loads a deferred field through here: record the stored
+        # code so a later save() compares against what the database holds.
+        fields = None if fields is None else list(fields)
+        super().refresh_from_db(using=using, fields=fields, **kwargs)
+        if fields is None or 'public_code' in fields:
+            self._loaded_public_code = self.__dict__.get('public_code')
+
     @property
     def public_path(self):
         """Canonical last URL segment `<readable-name>-<code>`; None without a code."""
@@ -176,21 +184,32 @@ class Product(models.Model):
         if self._state.adding:
             self._save_with_new_public_code(*args, **kwargs)
             return
-        if 'public_code' in self.__dict__ and self.public_code != getattr(self, '_loaded_public_code', self.public_code):
+        if 'public_code' in self.__dict__ and self.public_code != self._stored_public_code(kwargs.get('using')):
             raise ValueError('Product.public_code is immutable.')
         super().save(*args, **kwargs)
+
+    def _stored_public_code(self, using=None):
+        """The code the database holds: remembered when loaded, else one query (deferred instances)."""
+        loaded = getattr(self, '_loaded_public_code', None)
+        if loaded is not None:
+            return loaded
+        return (
+            type(self)._base_manager.using(using or router.db_for_write(type(self), instance=self))
+            .filter(pk=self.pk).values_list('public_code', flat=True).first()
+        )
 
     def _save_with_new_public_code(self, *args, **kwargs):
         """Insert; if a concurrent insert took the same code, retry with another."""
         using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        original_pk = self.pk  # explicit ids (restores/imports) must survive a retry
         for attempt in range(1, MAX_CODE_ATTEMPTS + 1):
             try:
                 # Savepoint: a failed INSERT must not poison an enclosing transaction.
                 with transaction.atomic(using=using):
                     super().save(*args, **kwargs)
             except IntegrityError:
-                # The savepoint rolled the insert back; forget the id.
-                self.pk = None
+                # The savepoint rolled the insert back; forget an id the DB assigned.
+                self.pk = original_pk
                 self._state.adding = True
                 collided = Product.objects.filter(public_code=self.public_code).exists()
                 if attempt == MAX_CODE_ATTEMPTS or not collided:

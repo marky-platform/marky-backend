@@ -80,6 +80,38 @@ class ProductPublicCodeTests(MarkyAPITestCase):
         self.assertEqual(second.public_code, 'abcdef')
         self.assertNotEqual(second.public_code, first.public_code)
 
+    def test_saving_a_deferred_instance_does_not_trip_the_immutability_check(self):
+        product = self._product()
+        code = product.public_code
+        deferred = Product.objects.only('id', 'name').get(pk=product.pk)
+        self.assertEqual(deferred.public_code, code)  # lazy-loads the field
+        deferred.name = 'Renombrado'
+        deferred.save()
+        product.refresh_from_db()
+        self.assertEqual(product.name, 'Renombrado')
+        self.assertEqual(product.public_code, code)
+
+    def test_changing_the_code_of_a_deferred_instance_is_still_rejected(self):
+        product = self._product()
+        deferred = Product.objects.only('id', 'name').get(pk=product.pk)
+        deferred.public_code = 'zzzzzz'  # assigned without ever loading the stored one
+        with self.assertRaises(ValueError):
+            deferred.save()
+        product.refresh_from_db()
+        self.assertNotEqual(product.public_code, 'zzzzzz')
+
+    def test_a_failed_insert_keeps_an_explicit_primary_key_when_retrying(self):
+        first = self._product('Uno')
+        explicit_pk = first.pk + 1000
+        second = Product(
+            pk=explicit_pk, name='Dos', description='D', price=Decimal('1.00'),
+            business=self.profile, public_code=first.public_code,
+        )
+        with mock.patch('products.models.generate_public_code', return_value='abcdef'):
+            second.save()
+        self.assertEqual(second.pk, explicit_pk)
+        self.assertEqual(Product.objects.get(pk=explicit_pk).public_code, 'abcdef')
+
     def test_database_rejects_duplicate_codes(self):
         first = self._product('Uno')
         second = self._product('Dos')
