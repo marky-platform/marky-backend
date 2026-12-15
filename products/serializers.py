@@ -358,7 +358,7 @@ def validate_category_promotion_window(attrs, instance):
 class ProductCategoryLiteSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductCategory
-        fields = ['id', 'name', 'slug']
+        fields = ['id', 'name']
 
 
 class ProductCategoryBasicSerializer(serializers.ModelSerializer):
@@ -367,7 +367,7 @@ class ProductCategoryBasicSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductCategory
         fields = [
-            'id', 'name', 'slug', 'icon', 'multibuy_option', 'discount_percentage',
+            'id', 'name', 'icon', 'multibuy_option', 'discount_percentage',
             'promotion_starts_at', 'promotion_ends_at', 'promotion_status', 'is_available'
         ]
 
@@ -392,6 +392,7 @@ class ProductCategoryBasicSerializer(serializers.ModelSerializer):
 
 
 class ProductSerializer(ProductPriceMixin, serializers.ModelSerializer):
+    public_path = serializers.CharField(read_only=True)
     primary_price = serializers.SerializerMethodField()
     secondary_price = serializers.SerializerMethodField()
     primary_price_with_discount = serializers.SerializerMethodField()
@@ -416,7 +417,7 @@ class ProductSerializer(ProductPriceMixin, serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = [
-            'id', 'name', 'slug', 'description', 'price', 'category', 'is_active',
+            'id', 'name', 'public_code', 'public_path', 'description', 'price', 'category', 'is_active',
             'category_multibuy_option', 'category_discount_percentage', 'category_promotion_starts_at', 'category_promotion_ends_at',
             'category_promotion_status',
             'stopper', 'multibuy_option', 'discount_percentage', 'is_available',
@@ -447,6 +448,7 @@ class ProductSerializer(ProductPriceMixin, serializers.ModelSerializer):
 
 
 class ProductLiteSerializer(ProductPriceMixin, serializers.ModelSerializer):
+    public_path = serializers.CharField(read_only=True)
     isFavorite = serializers.SerializerMethodField()
     isRecommended = serializers.SerializerMethodField()
     image = serializers.SerializerMethodField()
@@ -466,7 +468,7 @@ class ProductLiteSerializer(ProductPriceMixin, serializers.ModelSerializer):
 
     class Meta:
         model = Product
-        fields = ['id', 'name', 'slug', 'description', 'price', 'isFavorite', 'isRecommended', 'image', 'image_thumbnail',
+        fields = ['id', 'name', 'public_code', 'public_path', 'description', 'price', 'isFavorite', 'isRecommended', 'image', 'image_thumbnail',
                   'multibuy_option', 'discount_percentage', 'promotion_starts_at', 'promotion_ends_at',
                   'promotion_status', 'is_available',
                   'primary_price', 'secondary_price',
@@ -599,7 +601,7 @@ class ProductCategoryWithProductsSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductCategory
         fields = [
-            'id', 'name', 'slug', 'icon', 'multibuy_option', 'discount_percentage',
+            'id', 'name', 'icon', 'multibuy_option', 'discount_percentage',
             'promotion_starts_at', 'promotion_ends_at', 'promotion_status', 'is_available', 'products'
         ]
 

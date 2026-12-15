@@ -11,7 +11,7 @@ from .models import Product
 from .pagination import AllResultsPagination
 from .serializers import ProductCategoryBasicSerializer, ProductCategoryWithProductsSerializer
 from .public_serializers import PublicProductSerializer
-from .slugs import UNCATEGORIZED_SLUG
+from .public_codes import split_public_path
 
 PRODUCT_NOT_FOUND_MESSAGE = 'No se encontró el producto solicitado.'
 
@@ -95,10 +95,8 @@ def _public_product_response(request, business, **lookup):
 class PublicProductDetailView(generics.GenericAPIView):
     """LEGACY public product detail by numeric id — `marky.one/<business_id>/product/<id>`.
 
-    Kept for existing clients/bookmarks during the canonical-URL rollout; the
-    frontend resolves it and redirects to the canonical slug URL. New clients
-    should use PublicProductBySlugView. Remove only in a separate release once
-    legacy traffic is negligible.
+    Kept for existing links; the frontend resolves it and redirects to the
+    canonical `<name>-<code>` URL (PublicProductByPathView).
     """
     permission_classes = [AllowAny]
     throttle_scope = 'public'
@@ -110,21 +108,21 @@ class PublicProductDetailView(generics.GenericAPIView):
 
 
 @extend_schema(tags=['Products'], responses={200: PublicProductSerializer})
-class PublicProductBySlugView(generics.GenericAPIView):
-    """Canonical public product detail — `marky.one/<business_id>/<category-slug>/<product-slug>`.
+class PublicProductByPathView(generics.GenericAPIView):
+    """Stable public product URL — `marky.one/<business_id>/<readable-name>-<code>`.
 
-    `sin-categoria` resolves only to uncategorized products; any other
-    category segment must be a category of the same business. A product under
-    another business, another category, hidden, or missing is a 404.
+    The trailing code identifies the product within the business; the readable
+    prefix is decorative and may be stale (clients compare it with the returned
+    `public_path` and redirect). Malformed segments, codes of other businesses,
+    hidden and deleted products all answer the same 404.
     """
     permission_classes = [AllowAny]
     throttle_scope = 'public'
     serializer_class = PublicProductSerializer
 
-    def get(self, request, business_id, category_slug, product_slug, *args, **kwargs):
+    def get(self, request, business_id, segment, *args, **kwargs):
         business = get_business_or_404(business_id)
-        if category_slug == UNCATEGORIZED_SLUG:
-            category_lookup = {'category__isnull': True}
-        else:
-            category_lookup = {'category__business': business, 'category__slug': category_slug}
-        return _public_product_response(request, business, slug=product_slug, **category_lookup)
+        parsed = split_public_path(segment)
+        if parsed is None:
+            raise NotFound(PRODUCT_NOT_FOUND_MESSAGE)
+        return _public_product_response(request, business, public_code=parsed[1])

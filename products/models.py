@@ -1,15 +1,9 @@
 from decimal import Decimal
 from django.core.validators import MinValueValidator, MaxValueValidator
-from django.db import models
+from django.db import IntegrityError, models, router, transaction
 from business.models import BusinessProfile
 from utils.thumbnails import make_thumbnail
-from .slugs import (
-    CATEGORY_FALLBACK_PREFIX,
-    PRODUCT_FALLBACK_PREFIX,
-    RESERVED_CATEGORY_SLUGS,
-    SLUG_MAX_LENGTH,
-    SlugAllocationMixin,
-)
+from .public_codes import MAX_CODE_ATTEMPTS, build_public_path, generate_public_code
 
 DISCOUNT_PERCENTAGE_VALIDATORS = [MinValueValidator(Decimal('0')), MaxValueValidator(Decimal('100'))]
 
@@ -31,17 +25,9 @@ class ProductCtaLabel(models.TextChoices):
     BUY_NOW = "buy_now", "Comprar ahora"
 
 
-class ProductCategory(SlugAllocationMixin, models.Model):
-    SLUG_SCOPE_FIELDS = ('business_id',)
-    SLUG_FALLBACK_PREFIX = CATEGORY_FALLBACK_PREFIX
-    RESERVED_SLUGS = RESERVED_CATEGORY_SLUGS
-
+class ProductCategory(models.Model):
     business = models.ForeignKey(BusinessProfile, on_delete=models.CASCADE, related_name='product_categories')
     name = models.CharField(max_length=255)
-    # Public URL segment; follows the name, so renaming changes the URL (see products/slugs.py).
-    # Nullable only for the rolling-deploy window (old code inserts without a
-    # slug); a follow-up migration makes it NOT NULL once this code is live.
-    slug = models.SlugField(max_length=SLUG_MAX_LENGTH, editable=False, db_index=False, null=True, blank=True)
     icon = models.CharField(max_length=50)
     order = models.IntegerField(default=1)
     # promotion
@@ -62,19 +48,10 @@ class ProductCategory(SlugAllocationMixin, models.Model):
     def __str__(self):
         return self.name
 
-    def slug_scope_queryset(self):
-        return ProductCategory.objects.filter(business_id=self.business_id)
-
     class Meta:
         verbose_name = "Product Category"
         verbose_name_plural = "Product Categories"
         ordering = ['order', 'id']
-        constraints = [
-            models.UniqueConstraint(
-                fields=['business', 'slug'],
-                name='unique_category_slug_per_business',
-            ),
-        ]
 
 
 def next_product_order(category):
@@ -85,20 +62,19 @@ def next_product_order(category):
     return (max_order or 0) + 1
 
 
-class Product(SlugAllocationMixin, models.Model):
-    SLUG_SCOPE_FIELDS = ('business_id', 'category_id')
-    SLUG_FALLBACK_PREFIX = PRODUCT_FALLBACK_PREFIX
-
+class Product(models.Model):
     STOPPER_CHOICES = [
         ('FAVORITE', 'Favorito del mes'),
         ('RECOMMENDED', 'Recomendado'),
     ]
 
     name = models.CharField(max_length=255)
-    # Public URL segment, unique within (business, category) or among the
-    # business's uncategorized products; regenerated on rename, kept across
-    # category moves (re-suffixed only on a collision in the new category).
-    slug = models.SlugField(max_length=SLUG_MAX_LENGTH, editable=False, db_index=False, null=True, blank=True)
+    # Stable public identifier used in `/<business>/<name>-<code>`; allocated on
+    # create, immutable afterwards (see products/public_codes.py). The readable
+    # prefix is derived from `name` on the fly and is never stored.
+    public_code = models.CharField(
+        max_length=6, editable=False, unique=True, default=generate_public_code,
+    )
     description = models.TextField()
     price = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(Decimal('0'))])
     category = models.ForeignKey(ProductCategory, on_delete=models.CASCADE,
@@ -163,16 +139,6 @@ class Product(SlugAllocationMixin, models.Model):
                 condition=models.Q(stopper='RECOMMENDED'),
                 name='unique_recommended_stopper_per_category',
             ),
-            models.UniqueConstraint(
-                fields=['business', 'category', 'slug'],
-                condition=models.Q(category__isnull=False),
-                name='unique_product_slug_per_category',
-            ),
-            models.UniqueConstraint(
-                fields=['business', 'slug'],
-                condition=models.Q(category__isnull=True),
-                name='unique_uncategorized_product_slug_per_business',
-            ),
             models.CheckConstraint(
                 condition=(
                     models.Q(
@@ -195,11 +161,44 @@ class Product(SlugAllocationMixin, models.Model):
     def __str__(self):
         return self.name
 
-    def slug_scope_queryset(self):
-        qs = Product.objects.filter(business_id=self.business_id)
-        if self.category_id is None:
-            return qs.filter(category__isnull=True)
-        return qs.filter(category_id=self.category_id)
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        instance._loaded_public_code = instance.__dict__.get('public_code')
+        return instance
+
+    @property
+    def public_path(self):
+        """Canonical last URL segment `<readable-name>-<code>`; None without a code."""
+        return build_public_path(self.name, self.public_code)
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            self._save_with_new_public_code(*args, **kwargs)
+            return
+        if 'public_code' in self.__dict__ and self.public_code != getattr(self, '_loaded_public_code', self.public_code):
+            raise ValueError('Product.public_code is immutable.')
+        super().save(*args, **kwargs)
+
+    def _save_with_new_public_code(self, *args, **kwargs):
+        """Insert; if a concurrent insert took the same code, retry with another."""
+        using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        for attempt in range(1, MAX_CODE_ATTEMPTS + 1):
+            try:
+                # Savepoint: a failed INSERT must not poison an enclosing transaction.
+                with transaction.atomic(using=using):
+                    super().save(*args, **kwargs)
+            except IntegrityError:
+                # The savepoint rolled the insert back; forget the id.
+                self.pk = None
+                self._state.adding = True
+                collided = Product.objects.filter(public_code=self.public_code).exists()
+                if attempt == MAX_CODE_ATTEMPTS or not collided:
+                    raise
+                self.public_code = generate_public_code()
+                continue
+            self._loaded_public_code = self.public_code
+            return
 
     def has_stopper(self):
         return self.stopper is not None
