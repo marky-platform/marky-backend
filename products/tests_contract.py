@@ -8,17 +8,17 @@ CATEGORIES_URL = '/api/v1/products/product-categories/'
 PRODUCTS_URL = '/api/v1/products/products/'
 
 CATEGORY_BASIC_KEYS = {
-    'id', 'name', 'slug', 'icon', 'multibuy_option', 'discount_percentage',
+    'id', 'name', 'icon', 'multibuy_option', 'discount_percentage',
     'promotion_starts_at', 'promotion_ends_at', 'promotion_status', 'is_available',
 }
 PRODUCT_LITE_KEYS = {
-    'id', 'name', 'slug', 'description', 'price', 'isFavorite', 'isRecommended', 'image', 'image_thumbnail',
+    'id', 'name', 'public_code', 'public_path', 'description', 'price', 'isFavorite', 'isRecommended', 'image', 'image_thumbnail',
     'multibuy_option', 'discount_percentage', 'promotion_starts_at', 'promotion_ends_at',
     'promotion_status', 'is_available', 'primary_price', 'secondary_price',
     'primary_price_with_discount', 'secondary_price_with_discount',
 }
 PRODUCT_DETAIL_KEYS = {
-    'id', 'name', 'slug', 'description', 'price', 'category', 'is_active',
+    'id', 'name', 'public_code', 'public_path', 'description', 'price', 'category', 'is_active',
     'category_multibuy_option', 'category_discount_percentage', 'category_promotion_starts_at',
     'category_promotion_ends_at', 'category_promotion_status',
     'stopper', 'multibuy_option', 'discount_percentage', 'is_available',
@@ -29,7 +29,7 @@ PRODUCT_DETAIL_KEYS = {
     'primary_price', 'secondary_price', 'primary_price_with_discount', 'secondary_price_with_discount',
 }
 CATALOG_GROUP_KEYS = {
-    'id', 'name', 'slug', 'icon', 'multibuy_option', 'discount_percentage',
+    'id', 'name', 'icon', 'multibuy_option', 'discount_percentage',
     'promotion_starts_at', 'promotion_ends_at', 'promotion_status', 'is_available', 'products',
 }
 

@@ -4,7 +4,7 @@ from business.public_views import PublicBusinessProfileView
 from products.public_views import (
     PublicCatalogView,
     PublicCategoryListView,
-    PublicProductBySlugView,
+    PublicProductByPathView,
     PublicProductDetailView,
 )
 
@@ -16,8 +16,8 @@ urlpatterns = [
     # Legacy numeric detail, kept during the canonical-URL rollout.
     path('business/<str:business_id>/products/<int:pk>/', PublicProductDetailView.as_view(), name='public-business-product-detail'),
     path(
-        'business/<str:business_id>/categories/<slug:category_slug>/products/<slug:product_slug>/',
-        PublicProductBySlugView.as_view(),
-        name='public-business-product-by-slug',
+        'business/<str:business_id>/product-path/<str:segment>/',
+        PublicProductByPathView.as_view(),
+        name='public-business-product-by-path',
     ),
 ]
