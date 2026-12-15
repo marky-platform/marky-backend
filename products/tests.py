@@ -3,12 +3,12 @@ import tempfile
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest import mock, skipIf
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, connection, models, transaction
+from django.db import IntegrityError
 from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
 from rest_framework import serializers
@@ -706,7 +706,6 @@ class TestProductFavoriteStopperConstraint(MarkyAPITestCase):
         cls.category = ProductCategory.objects.create(business=cls.profile, name='Cat', icon='icon')
 
     def test_second_favorite_in_same_category_raises_integrity_error(self):
-        from django.db import IntegrityError
 
         Product.objects.create(
             name='First Favorite', description='Desc', price=Decimal('10.00'),
@@ -777,7 +776,6 @@ class TestProductRecommendedStopperConstraint(MarkyAPITestCase):
         cls.category = ProductCategory.objects.create(business=cls.profile, name='Cat', icon='icon')
 
     def test_second_recommended_in_same_category_raises_integrity_error(self):
-        from django.db import IntegrityError
 
         Product.objects.create(
             name='First Recommended', description='Desc', price=Decimal('10.00'),
@@ -1247,7 +1245,6 @@ class TestProductStopperIntegrityErrorBackstop(MarkyAPITestCase):
         violation), it must propagate as-is rather than being reported as a
         fake 'Ya existe un Recomendado...' conflict."""
         from unittest.mock import patch
-        from django.db import IntegrityError
         from products.serializers import ProductInputSerializer
 
         serializer = ProductInputSerializer()
@@ -1264,7 +1261,6 @@ class TestProductStopperIntegrityErrorBackstop(MarkyAPITestCase):
     def test_update_unrelated_integrity_error_is_not_mislabeled_as_stopper_conflict(self):
         """Same guarantee as above, for update()."""
         from unittest.mock import patch
-        from django.db import IntegrityError
         from products.serializers import ProductInputSerializer
 
         product = Product.objects.create(
