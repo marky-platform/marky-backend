@@ -12,8 +12,11 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 from datetime import timedelta
 from pathlib import Path
 import environ
+import logging
 import os
+import re
 
+from marky_backend.prod_checks import validate_production_env
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -22,7 +25,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 env_file = os.path.join(BASE_DIR, ".env")
 env = environ.Env()
 env.read_env(env_file)
-
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
@@ -33,10 +35,59 @@ SECRET_KEY = env.str("SECRET_KEY")
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = env.bool("DEBUG", default=False)
 
+# Con DEBUG=False se exige el entorno completo (falla al arrancar, no degrada a SQLite/FS local).
+if not DEBUG:
+    validate_production_env(os.environ)
+
+SENTRY_DSN = env.str('SENTRY_DSN', default='')
+if SENTRY_DSN:
+    import sentry_sdk
+    from sentry_sdk.integrations.django import DjangoIntegration
+
+    from sentry_sdk.integrations.logging import LoggingIntegration
+
+    # Tasa de trazas: 1.0 en local para poder verificar; en QA/producción, baja (cuota del plan gratuito).
+    SENTRY_TRACES_SAMPLE_RATE = env.float('SENTRY_TRACES_SAMPLE_RATE', default=1.0 if DEBUG else 0.1)
+
+    def _sentry_traces_sampler(sampling_context):
+        # Los healthchecks de Railway no aportan nada y consumirían la cuota de trazas.
+        path = (sampling_context.get('wsgi_environ') or {}).get('PATH_INFO', '')
+        if path.rstrip('/') in ('/healthz', '/readyz'):
+            return 0.0
+        return SENTRY_TRACES_SAMPLE_RATE
+
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        # Explícito (qa | production): el nombre del entorno de Railway no es fiable para esto.
+        environment=env.str('SENTRY_ENVIRONMENT', default='') or ('development' if DEBUG else 'unknown'),
+        # Release = SHA del commit; el mismo SHA pasa de QA a producción.
+        release=env.str('SENTRY_RELEASE', default='') or os.environ.get('RAILWAY_GIT_COMMIT_SHA') or None,
+        integrations=[
+            DjangoIntegration(),
+            # Logs a Sentry solo desde WARNING para no gastar cuota con INFO.
+            LoggingIntegration(sentry_logs_level=logging.WARNING),
+        ],
+        traces_sampler=_sentry_traces_sampler,
+        enable_logs=True,
+        # Sin PII: los flujos de auth llevan emails y códigos de verificación.
+        send_default_pii=False,
+    )
+
 ALLOWED_HOSTS = env.list("HOST", default=["*"])
 
-# SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
-# SECURE_SSL_REDIRECT = env.bool("SECURE_REDIRECT", default=False)
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+if not DEBUG:
+    # HTTPS detrás del proxy de Railway. Los healthchecks pueden llegar por http: se eximen del redirect
+    # (la regex se evalúa contra el path sin la barra inicial).
+    SECURE_SSL_REDIRECT = env.bool('SECURE_SSL_REDIRECT', default=True)
+    SECURE_REDIRECT_EXEMPT = [r'^healthz/?$', r'^readyz/?$']
+    # HSTS: max-age corto al inicio (1 hora); subir con SECURE_HSTS_SECONDS cuando HTTPS esté probado.
+    SECURE_HSTS_SECONDS = env.int('SECURE_HSTS_SECONDS', default=3600)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = env.bool('SECURE_HSTS_INCLUDE_SUBDOMAINS', default=False)
+    SECURE_HSTS_PRELOAD = env.bool('SECURE_HSTS_PRELOAD', default=False)
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 # FIELD_ENCRYPTION_KEY = env.str("FIELD_ENCRYPTION_KEY", default=None)
 
 
@@ -49,23 +100,34 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'anymail',
     'corsheaders',
     'simple_history',
     'post_office',
     'rest_framework',
     'rest_framework_simplejwt',
+    'rest_framework_simplejwt.token_blacklist',
     'drf_spectacular',
+    'cities_light',
+    'users',
+    'business',
+    'products',
+    'notifications',
+    'analytics',
 ]
 
 MIDDLEWARE = [
+    'marky_backend.request_id.RequestIdMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
-    'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'django.middleware.locale.LocaleMiddleware',
+    'django.middleware.common.CommonMiddleware',
 ]
 
 ROOT_URLCONF = 'marky_backend.urls'
@@ -88,7 +150,6 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'marky_backend.wsgi.application'
 
-
 # Database
 # https://docs.djangoproject.com/en/5.1/ref/settings/#databases
 
@@ -101,9 +162,25 @@ DATABASES = {
 
 if env.str("DATABASE_URL", default=None):
     DATABASES = {
-        'default': env.db(engine='django.db.backends.postgresql_psycopg2')
+        # 'default': env.db(engine='django.db.backends.postgresql_psycopg2')
+        'default': env.db(engine='django.contrib.gis.db.backends.postgis')
     }
+    # Reutiliza conexiones entre requests (solo PostGIS; SQLite local se deja con el default).
+    DATABASES['default']['CONN_MAX_AGE'] = env.int('CONN_MAX_AGE', default=60)
+    DATABASES['default']['CONN_HEALTH_CHECKS'] = env.bool('CONN_HEALTH_CHECKS', default=True)
 
+# Cache compartida entre workers (los throttles de DRF guardan sus contadores aquí).
+# Por defecto DatabaseCache: crear la tabla con `python manage.py createcachetable` (idempotente;
+# el comando `release`, pre-deploy en Railway, ya lo hace). CACHE_URL permite usar Redis, p. ej. rediscache://host:6379/1
+if env.str('CACHE_URL', default=''):
+    CACHES = {'default': env.cache_url('CACHE_URL')}
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+            'LOCATION': 'django_cache',
+        }
+    }
 
 # Password validation
 # https://docs.djangoproject.com/en/5.1/ref/settings/#auth-password-validators
@@ -123,23 +200,45 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
-
 # Internationalization
 # https://docs.djangoproject.com/en/5.1/topics/i18n/
 
-LANGUAGE_CODE = 'en-us'
-
-TIME_ZONE = 'UTC'
-
+LANGUAGE_CODE = 'es'
+TIME_ZONE = 'America/Asuncion'
+# Pulso: zona de un negocio sin ciudad (ni país) que permita deducirla.
+DEFAULT_BUSINESS_TIME_ZONE = 'America/Caracas'
 USE_I18N = True
-
+USE_L10N = True
 USE_TZ = True
 
+LOCALE_PATHS = [
+    os.path.join(BASE_DIR, 'locale')
+]
 
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/5.1/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
+MEDIA_URL = '/media/'
+MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+
+STORAGES = {
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+}
+
+from .storage_config import build_r2_storage  # noqa: E402
+
+if env.str("AWS_ACCESS_KEY_ID", default=None):
+    STORAGES["default"] = build_r2_storage(lambda name: env.str(name, default=None))
+    _r2_custom_domain = env.str("AWS_S3_CUSTOM_DOMAIN", default=None)
+    if _r2_custom_domain:
+        MEDIA_URL = f"https://{_r2_custom_domain}/"
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.1/ref/settings/#default-auto-field
@@ -147,15 +246,47 @@ STATIC_URL = 'static/'
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 # Custom user model
-# AUTH_USER_MODEL = "users.User"
+AUTH_USER_MODEL = "users.User"
 #
 EMAIL_BACKEND = 'post_office.EmailBackend'
-# EMAIL_HOST = env.str("EMAIL_HOST", "smtp.sendgrid.net")
-# EMAIL_HOST_USER = env.str("SENDGRID_USERNAME", "")
-# EMAIL_HOST_PASSWORD = env.str("SENDGRID_PASSWORD", "")
-# DEFAULT_FROM_EMAIL = env.str("DEFAULT_FROM_EMAIL", "")
-# EMAIL_PORT = 587
-# EMAIL_USE_TLS = True
+DEFAULT_FROM_EMAIL = env.str("DEFAULT_FROM_EMAIL", "")
+
+ANYMAIL = {
+    'RESEND_API_KEY': env.str("RESEND_API_KEY", ""),
+    'REQUESTS_TIMEOUT': (5, 15),  # (conexión, lectura) en segundos
+}
+
+# Correo (F-17): `queue_mail` registra la fila y la envía en línea tras el commit. Si falla, un worker/cron
+# con `send_queued_mail` la reintenta (hasta MAX_RETRIES, cada RETRY_INTERVAL); `purge_mail` limpia (F-44).
+POST_OFFICE = {
+    'DEFAULT_PRIORITY': 'medium',
+    'MAX_RETRIES': 3,
+    'RETRY_INTERVAL': timedelta(minutes=5),
+    'BACKENDS': {
+        'default': 'anymail.backends.resend.EmailBackend',
+    },
+}
+
+# Retención de filas de correo ya procesadas (guardan códigos/enlaces): comando `purge_mail`.
+MAIL_RETENTION_HOURS = env.int('MAIL_RETENTION_HOURS', default=24)
+
+# Tope de categorías por negocio (F-28). Las listas de categorías no se paginan,
+# así que este tope acota el tamaño de sus respuestas.
+MAX_CATEGORIES_PER_BUSINESS = env.int('MAX_CATEGORIES_PER_BUSINESS', default=100)
+
+FRONTEND_URL = env.str('FRONTEND_URL', 'http://localhost:3000')
+
+if not DEBUG:
+    # Orígenes confiables para CSRF (admin de Django sobre HTTPS): dominios propios y el frontend.
+    CSRF_TRUSTED_ORIGINS = (
+        [f'https://{host}' for host in ALLOWED_HOSTS if host and not host.startswith(('*', '.'))]
+        + [FRONTEND_URL.rstrip('/')]
+        + env.list('CSRF_TRUSTED_ORIGINS', default=[])
+    )
+    # El healthcheck de Railway llega con Host: healthcheck.railway.app. Se permite aquí (después de
+    # armar CSRF_TRUSTED_ORIGINS, para que no cuente como origen confiable).
+    if 'healthcheck.railway.app' not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append('healthcheck.railway.app')
 
 CORS_ALLOW_ALL = DEBUG
 CORS_ALLOW_ALL_ORIGINS = DEBUG
@@ -164,18 +295,37 @@ CORS_ALLOWED_ORIGINS = [
     'http://localhost:8000',
     'http://0.0.0.0:8000',
     'http://0.0.0.0:3000',
+] + env.list("CORS_ALLOWED_ORIGINS", default=[])
+
+# Vercel: producción en marky-admin.vercel.app; los previews llevan el slug del equipo
+# (marky-admin-<hash|git-rama>-<equipo>.vercel.app). Sin VERCEL_TEAM_SLUG no se aceptan previews.
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^https://marky-admin\.vercel\.app$",
+    r"^https://(www\.)?marky\.one$",
 ]
+_vercel_team = env.str('VERCEL_TEAM_SLUG', default='')
+if _vercel_team:
+    CORS_ALLOWED_ORIGIN_REGEXES.append(
+        rf"^https://marky-admin-[a-z0-9-]+-{re.escape(_vercel_team)}\.vercel\.app$"
+    )
+CORS_ALLOWED_ORIGIN_REGEXES += env.list("CORS_ALLOWED_ORIGIN_REGEXES", default=[])
 
 CORS_EXPOSE_HEADERS = [
     'content-disposition',
+    'x-request-id',
 ]
 
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(days=8),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=8),
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=30),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
     'ROTATE_REFRESH_TOKENS': True,
+    # Al rotar, el refresh token anterior queda en la blacklist (app token_blacklist).
     'BLACKLIST_AFTER_ROTATION': True,
     'UPDATE_LAST_LOGIN': False,
+    # Los tokens llevan el claim 'hash_password' (REVOKE_TOKEN_CLAIM); si cambia la contraseña,
+    # los access tokens emitidos antes dejan de valer (401). El logout no invalida access tokens.
+    'CHECK_REVOKE_TOKEN': True,
+    'REVOKE_TOKEN_CLAIM': 'hash_password',
 
     'ALGORITHM': 'HS256',
     'SIGNING_KEY': SECRET_KEY,
@@ -202,12 +352,38 @@ SIMPLE_JWT = {
     'SLIDING_TOKEN_REFRESH_LIFETIME': timedelta(days=1),
 }
 
-REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework.authentication.SessionAuthentication',
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+# Cantidad de proxies de confianza delante de Django (Railway = 1). DRF usa este valor
+# para derivar la IP del cliente desde X-Forwarded-For en los throttles; con 0 se ignora
+# el header y se usa REMOTE_ADDR (desarrollo local).
+NUM_PROXIES = env.int('NUM_PROXIES', default=0)
 
+REST_FRAMEWORK = {
+    'NUM_PROXIES': NUM_PROXIES,
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.ScopedRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'auth': '10/minute',
+        'resend': '3/minute',
+        'verify': '5/minute',
+        'recovery': '5/minute',
+        'refresh': '30/minute',
+        'password_change': '5/minute',
+        'validate_name': '30/minute',
+        'public': '60/minute',
+        'analytics': '120/minute',
+    },
+    'DEFAULT_PARSER_CLASSES': [
+        'drf_nested_forms.parsers.NestedMultiPartParser',
+        'drf_nested_forms.parsers.NestedJSONParser',
+        'rest_framework.parsers.FormParser',
+    ],
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 50
@@ -219,26 +395,71 @@ SPECTACULAR_SETTINGS = {
         "persistAuthorization": True,
         "displayOperationId": True,
     },
-    # TODO: if DEBUG allowAny, if not IsAuthenticated
+    # El acceso a schema/Swagger/ReDoc se restringe en urls.py (DEBUG o staff con sesión de /admin/).
     "SERVE_PERMISSIONS": ["rest_framework.permissions.AllowAny"],
     "TITLE": "Marky API",
     "DESCRIPTION": "API documentation for Marky",
     "VERSION": "v1",
+    'TAGS': [
+        {'name': 'Auth', 'description': 'All API endpoints related to authentication.'},
+        {'name': 'Business', 'description': 'All API endpoints related to business.'},
+        {'name': 'Cities', 'description': 'All API endpoints related to cities & countries.'},
+        {'name': 'Products', 'description': 'All API endpoints related to products.'},
+        {'name': 'Notifications', 'description': 'All API endpoints related to notifications.'},
+        # Add more tags as needed
+    ],
 }
+
+LOGGING_LEVEL = env.str('LOGGING_LEVEL', default='INFO')
 
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
-    'handlers': {
-        'console': {
-            'level': env.bool('LOGGING_LEVEL', default='DEBUG'),
-            'class': 'logging.StreamHandler',
+    'filters': {
+        'request_id': {'()': 'marky_backend.request_id.RequestIdFilter'},
+    },
+    'formatters': {
+        'standard': {
+            'format': '%(asctime)s %(levelname)s [%(request_id)s] %(name)s: %(message)s',
         },
     },
+    'handlers': {
+        'console': {
+            'level': LOGGING_LEVEL,
+            'class': 'logging.StreamHandler',
+            'filters': ['request_id'],
+            'formatter': 'standard',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': LOGGING_LEVEL,
+    },
     'loggers': {
-        'django.db.backends': {
-            'level': env.bool('LOGGING_DB_LEVEL', default='DEBUG'),
+        'django.request': {
             'handlers': ['console'],
+            'level': LOGGING_LEVEL,
+            'propagate': False,
         },
     },
 }
+
+# Analytics propio (app `analytics`)
+# Interruptor global: con False la ingesta pública responde 202 sin guardar nada.
+ANALYTICS_INGESTION_ENABLED = env.bool('ANALYTICS_INGESTION_ENABLED', default=True)
+# Retención de eventos crudos (13 meses); la aplica el comando `purge_analytics_events`.
+ANALYTICS_EVENT_RETENTION_DAYS = env.int('ANALYTICS_EVENT_RETENTION_DAYS', default=395)
+ANALYTICS_MAX_BATCH_SIZE = 20
+# Tope de eventos aceptados por negocio y minuto (F-19): limita el daño de la ingesta anónima
+# forjable. Lo que excede se responde 202 con `rejected` (contrato sin cambios).
+ANALYTICS_BUSINESS_MAX_EVENTS_PER_MINUTE = env.int('ANALYTICS_BUSINESS_MAX_EVENTS_PER_MINUTE', default=600)
+ANALYTICS_MAX_BODY_BYTES = 32 * 1024
+
+CITIES_LIGHT_DATA_DIR = os.path.join(BASE_DIR, 'cities')
+CITIES_LIGHT_TRANSLATION_LANGUAGES = ['es']
+CITIES_LIGHT_INCLUDE_COUNTRIES = ['PY', 'VE']
+
+try:
+    from marky_backend.local_settings import *  # noqa: F403 (override local opcional)
+except ImportError:
+    pass
